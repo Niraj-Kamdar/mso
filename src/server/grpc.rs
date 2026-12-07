@@ -70,8 +70,7 @@ impl OracleService for GrpcOracleService {
 
         // 1. Check L1 In-Memory Cache
         if let Some(entry) = self.feed.l1_cache.get(&symbol) {
-            let age = (now - entry.cached_at) as u64;
-            if age <= effective_ttl {
+            if crate::config::age_ms(now, entry.cached_at) <= effective_ttl {
                 return Ok(Response::new(PriceResponse {
                     symbol: entry.symbol.clone(),
                     price: entry.price,
@@ -91,8 +90,7 @@ impl OracleService for GrpcOracleService {
 
         match db_res {
             Some(record) => {
-                let age = (now - record.t) as u64;
-                let is_stale = age > (effective_ttl * 2);
+                let is_stale = crate::config::is_stale(now, record.t, effective_ttl);
 
                 Ok(Response::new(PriceResponse {
                     symbol: record.symbol,
@@ -239,5 +237,31 @@ impl OracleService for GrpcOracleService {
             .collect();
 
         Ok(Response::new(TicksResponse { symbol, samples }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbManager;
+
+    fn authed<T>(auth: &AuthManager, msg: T) -> Request<T> {
+        let (_, secret) = auth.create_key("grpc-test", None).unwrap();
+        let mut req = Request::new(msg);
+        req.metadata_mut().insert("x-api-key", secret.parse().unwrap());
+        req
+    }
+
+    #[tokio::test]
+    async fn test_huge_max_age_does_not_overflow() {
+        let db = DbManager::in_memory().unwrap();
+        let auth = AuthManager::new(db.clone()).unwrap();
+        let feed = FeedCoordinator::new(db.clone());
+        // Only in SQLite, so the staleness path runs
+        db.with_conn(|c| crate::db::queries::insert_tick(c, "SOL/USD", 1_000, 150.0, "t")).unwrap();
+        let svc = GrpcOracleService::new(feed, auth.clone());
+        let req = authed(&auth, PriceRequest { symbol: "SOL/USD".into(), max_age_ms: Some(u64::MAX) });
+        let res = svc.get_price(req).await.unwrap().into_inner();
+        assert_eq!(res.price, 150.0);
     }
 }
