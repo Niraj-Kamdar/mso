@@ -12,6 +12,7 @@ use tokio::time::Duration;
 use tracing::{info, warn};
 
 use crate::config::{self, Source};
+use crate::db::writer::TickWriter;
 use crate::db::DbManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +37,7 @@ pub struct FeedCoordinator {
     pub l1_cache: Arc<DashMap<String, CachedPrice>>,
     pub broadcast_tx: broadcast::Sender<PriceTickEvent>,
     pub db: DbManager,
+    writer: TickWriter,
 }
 
 impl FeedCoordinator {
@@ -44,8 +46,14 @@ impl FeedCoordinator {
         Self {
             l1_cache: Arc::new(DashMap::new()),
             broadcast_tx,
+            writer: TickWriter::start(db.clone()),
             db,
         }
+    }
+
+    /// Commits every queued tick to SQLite. Call before shutting down.
+    pub async fn flush(&self) {
+        self.writer.flush().await;
     }
 
     pub fn record_tick(&self, symbol: &str, price: f64, timestamp: i64, source: &str) {
@@ -74,14 +82,12 @@ impl FeedCoordinator {
         };
         let _ = self.broadcast_tx.send(event);
 
-        // 3. Persist to NVMe SQLite
-        let db = self.db.clone();
-        let sym = symbol.to_string();
-        let src = source.to_string();
-        tokio::spawn(async move {
-            let _ = db.with_conn(|conn| {
-                crate::db::queries::insert_tick(conn, &sym, timestamp, price, &src)
-            });
+        // 3. Queue for batched persistence (see db::writer)
+        self.writer.push(crate::db::queries::TickRecord {
+            symbol: symbol.to_string(),
+            t: timestamp,
+            price,
+            source: source.to_string(),
         });
     }
 
@@ -461,15 +467,9 @@ mod tests {
         assert_eq!(cached.source, "uniswap");
         assert!((cached.price - EXPECTED_PRICE).abs() < 0.01);
 
-        // record_tick persists asynchronously
-        let mut stored = None;
-        for _ in 0..50 {
-            stored = feed.db.with_conn(|c| crate::db::queries::get_latest_tick(c, "WETH/USDT")).unwrap();
-            if stored.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // record_tick persists in batches; flush commits the open one
+        feed.flush().await;
+        let stored = feed.db.with_conn(|c| crate::db::queries::get_latest_tick(c, "WETH/USDT")).unwrap();
         let tick = stored.expect("tick persisted");
         assert_eq!(tick.t, now);
         assert_eq!(tick.source, "uniswap");

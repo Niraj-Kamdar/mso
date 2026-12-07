@@ -166,7 +166,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let http_sock: SocketAddr = http_addr.parse()?;
             let grpc_sock: SocketAddr = grpc_addr.parse()?;
 
-            run_servers(feed_coord, auth_mgr, http_sock, grpc_sock).await?;
+            let flusher = feed_coord.clone();
+            tokio::select! {
+                res = run_servers(feed_coord, auth_mgr, http_sock, grpc_sock) => res?,
+                sig = shutdown_signal() => info!("{} received, shutting down", sig),
+            }
+            // Commit ticks still queued in memory before the process exits.
+            flusher.flush().await;
+            info!("Pending ticks flushed to SQLite. Bye.");
         }
 
         Commands::Key { action } => match action {
@@ -268,4 +275,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 fn chrono_placeholder(ts_millis: i64) -> String {
     let secs = ts_millis / 1000;
     format!("{} (epoch sec)", secs)
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM (what `docker stop` and `systemctl stop` send).
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = term.recv() => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl-C"
+    }
 }
