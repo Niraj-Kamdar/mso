@@ -27,11 +27,28 @@ impl DbManager {
         })
     }
 
+    /// Runs `f` on the calling thread, holding the connection lock. Blocks:
+    /// use it from plain threads, startup code and the CLI, never from an async
+    /// task (use [`DbManager::call`] there).
     pub fn with_conn<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&Connection) -> Result<R>,
     {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         f(&conn)
+    }
+
+    /// Async form of [`DbManager::with_conn`]: waits for the lock and runs the
+    /// query on Tokio's blocking-thread pool, so a slow query or a long rollup
+    /// never stalls the async workers serving requests and feeds.
+    pub async fn call<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&Connection) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.with_conn(f))
+            .await
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
     }
 }

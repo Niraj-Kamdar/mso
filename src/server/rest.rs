@@ -142,7 +142,8 @@ async fn get_price_handler(
     }
 
     // 2. Check SQLite fallback
-    let db_res = state.feed.db.with_conn(|conn| crate::db::queries::get_latest_tick(conn, &symbol));
+    let sym = symbol.clone();
+    let db_res = state.feed.db.call(move |conn| crate::db::queries::get_latest_tick(conn, &sym)).await;
     match db_res {
         Ok(Some(r)) => {
             let is_stale = crate::config::is_stale(now, r.t, effective_ttl);
@@ -177,7 +178,8 @@ async fn get_ticks_handler(
 
     let limit = clamp_limit(query.limit);
 
-    let rows = state.feed.db.with_conn(|conn| crate::db::queries::get_recent_ticks(conn, &symbol, limit));
+    let sym = symbol.clone();
+    let rows = state.feed.db.call(move |conn| crate::db::queries::get_recent_ticks(conn, &sym, limit)).await;
     match rows {
         Ok(samples) => Json(serde_json::json!({
             "symbol": symbol,
@@ -210,7 +212,8 @@ async fn get_candles_handler(
 
     let limit = clamp_limit(query.limit);
 
-    let rows = state.feed.db.with_conn(|conn| crate::db::queries::get_candles(conn, &table, &symbol, limit));
+    let sym = symbol.clone();
+    let rows = state.feed.db.call(move |conn| crate::db::queries::get_candles(conn, &table, &sym, limit)).await;
     match rows {
         Ok(candles) => Json(serde_json::json!({
             "symbol": symbol,
@@ -238,7 +241,8 @@ async fn get_stats_handler(
 
     let window = clamp_window_ms(query.window_ms);
 
-    let res = state.feed.db.with_conn(|conn| crate::db::queries::get_stats(conn, &symbol, window));
+    let sym = symbol.clone();
+    let res = state.feed.db.call(move |conn| crate::db::queries::get_stats(conn, &sym, window)).await;
     match res {
         Ok(Some(s)) => Json(serde_json::json!({
             "symbol": symbol,
