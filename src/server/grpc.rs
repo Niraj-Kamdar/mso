@@ -119,13 +119,22 @@ impl OracleService for GrpcOracleService {
         let mut rx = self.feed.broadcast_tx.subscribe();
 
         let stream = async_stream::try_stream! {
-            while let Ok(event) = rx.recv().await {
-                if event.symbol == target_symbol {
-                    yield PriceTick {
-                        symbol: event.symbol,
-                        price: event.price,
-                        timestamp: event.timestamp,
-                    };
+            loop {
+                match rx.recv().await {
+                    Ok(event) if event.symbol == target_symbol => {
+                        yield PriceTick {
+                            symbol: event.symbol,
+                            price: event.price,
+                            timestamp: event.timestamp,
+                        };
+                    }
+                    Ok(_) => {}
+                    // A slow subscriber fell more than the channel capacity behind:
+                    // skip to the newest ticks instead of silently ending its stream.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!("[grpc] stream for {} lagged, skipped {} ticks", target_symbol, n);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         };
@@ -244,12 +253,37 @@ impl OracleService for GrpcOracleService {
 mod tests {
     use super::*;
     use crate::db::DbManager;
+    use tokio_stream::StreamExt;
 
     fn authed<T>(auth: &AuthManager, msg: T) -> Request<T> {
         let (_, secret) = auth.create_key("grpc-test", None).unwrap();
         let mut req = Request::new(msg);
         req.metadata_mut().insert("x-api-key", secret.parse().unwrap());
         req
+    }
+
+    #[tokio::test]
+    async fn test_stream_survives_lag() {
+        let db = DbManager::in_memory().unwrap();
+        let auth = AuthManager::new(db.clone()).unwrap();
+        let feed = FeedCoordinator::new(db);
+        let svc = GrpcOracleService::new(feed.clone(), auth.clone());
+
+        let req = authed(&auth, StreamRequest { symbol: "SOL/USD".into(), ..Default::default() });
+        let mut stream = svc.stream_prices(req).await.unwrap().into_inner();
+
+        // Overflow the 1024-slot broadcast channel before the client reads anything
+        for i in 0..2_000 {
+            let _ = feed.broadcast_tx.send(crate::feed::PriceTickEvent {
+                symbol: "SOL/USD".into(), price: i as f64, timestamp: i, source: "t".into(),
+            });
+        }
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("stream should yield")
+            .expect("stream ended after lagging")
+            .unwrap();
+        assert!(first.price >= 976.0, "resumes at the retained tail, got {}", first.price);
     }
 
     #[tokio::test]
