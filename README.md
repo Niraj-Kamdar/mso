@@ -21,7 +21,7 @@ Self-hosted, high-performance, multi-asset oracle microservice designed for low-
 - **In-Memory Hot Caching & Smart TTL**:
   - Sub-millisecond responses directly from memory. Client `max_age_ms` is clamped to sensible lower and upper bounds.
 - **API Key Quota Management**:
-  - Scoped time-to-live API keys hashed with SHA-256 and cached in-memory.
+  - Scoped time-to-live API keys, stored as SHA-256 hashes and checked on every request (revocation is immediate).
   - Hard cap of 100 active keys to eliminate resource exhaustion.
 - **Dual Interface**:
   - **gRPC (Tonic)**: High-speed unary and streaming price ticks on port `50051`.
@@ -184,6 +184,8 @@ docker exec -it metasquare-oracle mso key create --app pnl-backend --ttl-days 30
 
 All requests must provide an active API key via `x-api-key: <KEY>` header, `Authorization: Bearer <KEY>`, or `?key=<KEY>` query parameter.
 
+Keys are checked against SQLite on every request, so `mso key create` and `mso key revoke` take effect immediately on a running server, with no restart. If the key lookup itself fails, the request is refused (`503` / gRPC `UNAVAILABLE`).
+
 | Endpoint | Method | Parameters | Description |
 |---|---|---|---|
 | `/health` | GET | None (Public) | Node uptime and service health check |
@@ -203,7 +205,7 @@ Service `oracle.v1.OracleService` ([`proto/oracle.proto`](proto/oracle.proto)), 
 - **`0` or unset**: every tick, as soon as it is ingested (about one per second for the fast tier, one per poll for the rest).
 - **`N > 0`**: at most one tick per `N` ms. The first tick is sent at once; ticks that arrive within `N` ms of the last one sent are coalesced and only the newest is sent when the interval ends. Nothing is sent if no new tick arrived, so values are never repeated.
 
-A client that falls more than 1,024 ticks behind skips ahead to the newest ones instead of being disconnected.
+A client that falls more than 1,024 ticks behind skips ahead to the newest ones instead of being disconnected. The stream re-checks its API key every second and ends with `UNAUTHENTICATED` once the key is revoked or expired.
 
 ---
 

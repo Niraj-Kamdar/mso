@@ -152,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 warn!("   Add this to your downstream apps (e.g. pnl-backend ORACLE_API_KEY)");
                 warn!("---------------------------------------------------------------");
             } else {
-                info!("Loaded {} registered API keys into in-memory auth cache.", existing_keys.len());
+                info!("{} API keys registered (checked against SQLite on every request).", existing_keys.len());
             }
 
             let feed_coord = FeedCoordinator::new(db_mgr.clone());
