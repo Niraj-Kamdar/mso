@@ -194,6 +194,17 @@ All requests must provide an active API key via `x-api-key: <KEY>` header, `Auth
 | `/` or `/docs` | GET | None (Public) | Interactive Scalar API Reference & Docs |
 | `/openapi.json` | GET | None (Public) | OpenAPI 3.1.0 JSON Specification |
 
+### gRPC
+
+Service `oracle.v1.OracleService` ([`proto/oracle.proto`](proto/oracle.proto)), with the same key in `x-api-key` or `authorization: Bearer <KEY>` metadata: `GetPrice`, `GetTicks`, `GetCandles`, `GetStats` and `StreamPrices`.
+
+`StreamPrices` sends ticks for one symbol, paced by `StreamRequest.interval_ms`:
+
+- **`0` or unset**: every tick, as soon as it is ingested (about one per second for the fast tier, one per poll for the rest).
+- **`N > 0`**: at most one tick per `N` ms. The first tick is sent at once; ticks that arrive within `N` ms of the last one sent are coalesced and only the newest is sent when the interval ends. Nothing is sent if no new tick arrived, so values are never repeated.
+
+A client that falls more than 1,024 ticks behind skips ahead to the newest ones instead of being disconnected.
+
 ---
 
 ## Deployment on Raspberry Pi 5 with Cloudflare Tunnel

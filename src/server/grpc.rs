@@ -3,6 +3,9 @@ pub mod proto {
 }
 
 use std::pin::Pin;
+use std::time::Duration;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::time::Instant;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
@@ -115,31 +118,10 @@ impl OracleService for GrpcOracleService {
         let inner = request.into_inner();
         let target_symbol =
             validate_symbol(&inner.symbol).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let every = (inner.interval_ms > 0).then(|| Duration::from_millis(inner.interval_ms as u64));
 
-        let mut rx = self.feed.broadcast_tx.subscribe();
-
-        let stream = async_stream::try_stream! {
-            loop {
-                match rx.recv().await {
-                    Ok(event) if event.symbol == target_symbol => {
-                        yield PriceTick {
-                            symbol: event.symbol,
-                            price: event.price,
-                            timestamp: event.timestamp,
-                        };
-                    }
-                    Ok(_) => {}
-                    // A slow subscriber fell more than the channel capacity behind:
-                    // skip to the newest ticks instead of silently ending its stream.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("[grpc] stream for {} lagged, skipped {} ticks", target_symbol, n);
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        };
-
-        Ok(Response::new(Box::pin(stream)))
+        let rx = self.feed.broadcast_tx.subscribe();
+        Ok(Response::new(Box::pin(price_stream(rx, target_symbol, every))))
     }
 
     async fn get_candles(
@@ -249,6 +231,67 @@ impl OracleService for GrpcOracleService {
     }
 }
 
+enum Wake {
+    Due,
+    Msg(Result<crate::feed::PriceTickEvent, RecvError>),
+}
+
+/// Ticks for one symbol.
+///
+/// `every = None` (interval_ms unset or 0): every tick, as soon as it arrives.
+/// `every = Some(d)`: at most one tick per `d`. The first tick goes out as soon
+/// as it arrives; ticks arriving within `d` of the last one sent are coalesced,
+/// and only the newest of them is sent when `d` has passed. Nothing is sent
+/// when no new tick arrived, so a slow feed is never padded with repeats.
+fn price_stream(
+    mut rx: broadcast::Receiver<crate::feed::PriceTickEvent>,
+    symbol: String,
+    every: Option<Duration>,
+) -> impl Stream<Item = Result<PriceTick, Status>> + Send + 'static {
+    async_stream::try_stream! {
+        let mut pending: Option<PriceTick> = None;
+        let mut next_send = Instant::now();
+
+        loop {
+            let due = pending.is_some();
+            let wake = tokio::select! {
+                _ = tokio::time::sleep_until(next_send), if due => Wake::Due,
+                m = rx.recv() => Wake::Msg(m),
+            };
+            match wake {
+                Wake::Due => {
+                    if let (Some(tick), Some(d)) = (pending.take(), every) {
+                        next_send = Instant::now() + d;
+                        yield tick;
+                    }
+                }
+                Wake::Msg(Ok(ev)) if ev.symbol == symbol => {
+                    let tick = PriceTick { symbol: ev.symbol, price: ev.price, timestamp: ev.timestamp };
+                    match every {
+                        None => yield tick,
+                        Some(d) => {
+                            let now = Instant::now();
+                            if pending.is_none() && now >= next_send {
+                                next_send = now + d;
+                                yield tick;
+                            } else {
+                                pending = Some(tick); // newest wins
+                            }
+                        }
+                    }
+                }
+                Wake::Msg(Ok(_)) => {}
+                // A slow subscriber fell more than the channel capacity behind:
+                // skip to the newest ticks instead of silently ending its stream.
+                Wake::Msg(Err(RecvError::Lagged(n))) => {
+                    tracing::warn!("[grpc] stream for {} lagged, skipped {} ticks", symbol, n);
+                }
+                Wake::Msg(Err(RecvError::Closed)) => break,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +303,64 @@ mod tests {
         let mut req = Request::new(msg);
         req.metadata_mut().insert("x-api-key", secret.parse().unwrap());
         req
+    }
+
+    fn ev(sym: &str, price: f64) -> crate::feed::PriceTickEvent {
+        crate::feed::PriceTickEvent { symbol: sym.into(), price, timestamp: price as i64, source: "t".into() }
+    }
+
+    async fn open_stream(interval_ms: u32) -> (FeedCoordinator, <GrpcOracleService as OracleService>::StreamPricesStream) {
+        let db = DbManager::in_memory().unwrap();
+        let auth = AuthManager::new(db.clone()).unwrap();
+        let feed = FeedCoordinator::new(db);
+        let svc = GrpcOracleService::new(feed.clone(), auth.clone());
+        let req = authed(&auth, StreamRequest { symbol: "SOL/USD".into(), interval_ms });
+        let stream = svc.stream_prices(req).await.unwrap().into_inner();
+        (feed, stream)
+    }
+
+    async fn next_within<S: Stream<Item = Result<PriceTick, Status>> + Unpin>(s: &mut S, ms: u64) -> Option<Result<PriceTick, Status>> {
+        tokio::time::timeout(std::time::Duration::from_millis(ms), s.next()).await.ok().flatten()
+    }
+
+    #[tokio::test]
+    async fn test_stream_interval_zero_sends_every_tick_immediately() {
+        let (feed, mut stream) = open_stream(0).await;
+        for p in [1.0, 2.0, 3.0] {
+            feed.broadcast_tx.send(ev("SOL/USD", p)).unwrap();
+            feed.broadcast_tx.send(ev("BTC/USD", p)).unwrap(); // other symbols filtered out
+        }
+        for p in [1.0, 2.0, 3.0] {
+            assert_eq!(next_within(&mut stream, 100).await.unwrap().unwrap().price, p);
+        }
+        assert!(next_within(&mut stream, 200).await.is_none(), "nothing else");
+    }
+
+    #[tokio::test]
+    async fn test_stream_interval_throttles_to_newest() {
+        let (feed, mut stream) = open_stream(300).await;
+        let t0 = std::time::Instant::now();
+
+        // First tick goes out at once
+        feed.broadcast_tx.send(ev("SOL/USD", 1.0)).unwrap();
+        assert_eq!(next_within(&mut stream, 100).await.unwrap().unwrap().price, 1.0);
+
+        // A burst inside the interval: held back, then only the newest is sent
+        for p in [2.0, 3.0, 4.0] {
+            feed.broadcast_tx.send(ev("SOL/USD", p)).unwrap();
+        }
+        assert!(next_within(&mut stream, 150).await.is_none(), "throttled until 300ms");
+        let got = next_within(&mut stream, 400).await.unwrap().unwrap();
+        assert_eq!(got.price, 4.0, "coalesced to the newest tick");
+        let elapsed = t0.elapsed().as_millis();
+        assert!((280..600).contains(&elapsed), "sent at the interval boundary, got {}ms", elapsed);
+
+        // No new ticks: nothing is repeated
+        assert!(next_within(&mut stream, 500).await.is_none());
+
+        // After a quiet period longer than the interval, a tick goes out at once
+        feed.broadcast_tx.send(ev("SOL/USD", 5.0)).unwrap();
+        assert_eq!(next_within(&mut stream, 100).await.unwrap().unwrap().price, 5.0);
     }
 
     #[tokio::test]
