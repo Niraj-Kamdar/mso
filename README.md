@@ -5,7 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Container Image](https://img.shields.io/badge/ghcr.io-niraj--kamdar%2Fmso-blue?logo=docker)](https://github.com/Niraj-Kamdar/mso/pkgs/container/mso)
 
-Self-hosted, high-performance, multi-asset oracle microservice designed for low-latency decentralized applications and prediction markets. Runs efficiently on lightweight Linux nodes (Raspberry Pi 5 with NVMe SSD) and exposes real-time streaming and REST gateways through Cloudflare Tunnels.
+Self-hosted, multi-asset price oracle for your own apps: one service polls the price sources, so apps share a single set of upstream calls (no duplicate requests, no per-app API limits) and get a local price history. Built to run on a small Linux node (Raspberry Pi 5 with NVMe SSD), with REST and gRPC exposed through a Cloudflare Tunnel.
+
+> **Not a low-latency oracle.** Prices are only as fresh as the feed intervals below (1 s at best, 60 s for most assets), and the service has not been latency-benchmarked. Use it for dashboards, PnL, history and off-chain logic, not for anything that needs sub-second guarantees.
 
 ---
 
@@ -16,15 +18,17 @@ Self-hosted, high-performance, multi-asset oracle microservice designed for low-
   - **Standard Tier (60-second batch)**: `BTC/USD`, `ETH/USD`, `ZEC/USD`, `PAXG/USD` (Tokenized Gold via Binance/Jupiter) and Backed xStocks (`SPY/USD`, `NVDA/USD`, `GOOG/USD`, `QQQ/USD`, `TSLA/USD` via Jupiter DEX with Yahoo Finance fallback).
   - **Ethereum L1 (opt-in)**: any Uniswap V3 pool as an on-chain TWAP oracle (e.g. `WETH/USDT`), read via `observe()` with a configurable window (`hot` 1m / `warm` 10m / `cool` 30m / `cold` 1h / custom).
 - **Time-Series Rollup Pyramid**:
-  - Auto-downsamples raw ticks $\rightarrow$ `candles_1m` (7-day retention) $\rightarrow$ `candles_1h` (90-day retention) $\rightarrow$ `candles_1d` (permanent archive).
-  - Storage footprint stays $<30$ MB forever.
+  - Auto-downsamples raw ticks (24-hour retention) $\rightarrow$ `candles_1m` (7-day retention) $\rightarrow$ `candles_1h` (90-day retention) $\rightarrow$ `candles_1d` (permanent archive).
+  - Runs every 5 minutes. Only closed buckets are written; the first run after startup rebuilds everything still retained (filling gaps from downtime), later runs only revisit recent buckets.
+  - Storage: about 32 MB at full retention for 14 assets (one at 1 s ticks, 13 at 60 s), measured by `cargo test --release rollup_bench -- --ignored --nocapture`. It scales with the number of assets; the permanent daily archive adds only tens of KB per asset per year.
 - **In-Memory Hot Caching & Smart TTL**:
-  - Sub-millisecond responses directly from memory. Client `max_age_ms` is clamped to sensible lower and upper bounds.
+  - The latest price per asset is served from memory, falling back to SQLite when the cached entry is older than the allowed age.
+  - Client `max_age_ms` is raised to at least the asset's feed interval (1 s for the fast tier, 60 s for standard); there is no upper bound. A SQLite fallback answer is marked `is_stale` when it is older than twice that age.
 - **API Key Quota Management**:
   - Scoped time-to-live API keys, stored as SHA-256 hashes and checked on every request (revocation is immediate).
   - Hard cap of 100 active keys to eliminate resource exhaustion.
 - **Dual Interface**:
-  - **gRPC (Tonic)**: High-speed unary and streaming price ticks on port `50051`.
+  - **gRPC (Tonic)**: unary calls plus a `StreamPrices` server stream on port `50051` (see [gRPC](#grpc)).
   - **REST / Web (Axum)**: REST API endpoints + Scalar Interactive API Reference on port `4000`.
 
 ---
