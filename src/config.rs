@@ -412,6 +412,17 @@ pub fn fallback_after_ms(symbol: &str) -> u64 {
     std::cmp::max(2 * base_resolution_ms(symbol), 5_000)
 }
 
+/// Age of a timestamp in ms. A timestamp slightly ahead of the local clock
+/// (exchange event time, clock skew) counts as age 0, not as ~584 million years.
+pub fn age_ms(now: i64, t: i64) -> u64 {
+    now.saturating_sub(t).max(0) as u64
+}
+
+/// A stored price is stale once it is older than twice the effective TTL.
+pub fn is_stale(now: i64, t: i64, effective_ttl: u64) -> bool {
+    age_ms(now, t) > effective_ttl.saturating_mul(2)
+}
+
 pub fn clamp_effective_ttl(symbol: &str, requested_ttl_ms: Option<u64>) -> u64 {
     let base = base_resolution_ms(symbol);
     match requested_ttl_ms {
@@ -431,6 +442,16 @@ mod tests {
         assert!(is_supported_symbol("PAXG/USD"));
         assert!(is_supported_symbol("SPY/USD"));
         assert!(!is_supported_symbol("SHIB/USD"));
+    }
+
+    #[test]
+    fn test_age_and_staleness_never_overflow() {
+        assert_eq!(age_ms(10_000, 4_000), 6_000);
+        assert_eq!(age_ms(10_000, 10_050), 0, "future timestamp is fresh, not ancient");
+        assert!(!is_stale(10_000, 10_050, 1_000));
+        assert!(is_stale(10_000, 7_000, 1_000));
+        assert!(!is_stale(10_000, 0, u64::MAX), "no overflow on huge TTL");
+        assert_eq!(age_ms(i64::MAX, i64::MIN), i64::MAX as u64);
     }
 
     #[test]
