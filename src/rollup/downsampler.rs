@@ -16,9 +16,11 @@ pub fn start_downsampler(db: DbManager) {
             ticker.tick().await;
             info!("[Rollup] Running time-series downsampling (1m -> 1h -> 1d) & pruning...");
 
-            let res = db.with_conn(|conn| {
-                crate::db::queries::run_downsampling_rollups_at(conn, crate::feed::now_ms(), incremental)
-            });
+            let res = db
+                .call(move |conn| {
+                    crate::db::queries::run_downsampling_rollups_at(conn, crate::feed::now_ms(), incremental)
+                })
+                .await;
 
             match res {
                 Ok(_) => {
