@@ -5,7 +5,7 @@ pub mod proto {
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
@@ -28,9 +28,16 @@ impl GrpcOracleService {
         Self { feed, auth }
     }
 
-    fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
-        let metadata = req.metadata();
-        let api_key = metadata
+    async fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        let key = request_key(req)?;
+        authenticate(&self.auth, &key).await
+    }
+}
+
+/// The API key from `x-api-key` or `authorization: Bearer` metadata.
+fn request_key<T>(req: &Request<T>) -> Result<String, Status> {
+    let metadata = req.metadata();
+    let api_key = metadata
             .get("x-api-key")
             .and_then(|v| v.to_str().ok())
             .or_else(|| {
@@ -40,14 +47,20 @@ impl GrpcOracleService {
                     .map(|v| v.trim_start_matches("Bearer ").trim())
             });
 
-        match api_key {
-            Some(key) => self
-                .auth
-                .authenticate(key)
-                .map(|_| ())
-                .map_err(|e| Status::unauthenticated(e.to_string())),
-            None => Err(Status::unauthenticated("Missing x-api-key metadata header")),
+    match api_key {
+        Some(key) => Ok(key.to_string()),
+        None => Err(Status::unauthenticated("Missing x-api-key metadata header")),
+    }
+}
+
+async fn authenticate(auth: &AuthManager, key: &str) -> Result<(), Status> {
+    match auth.authenticate(key).await {
+        Ok(_) => Ok(()),
+        Err(e @ crate::auth::AuthError::DatabaseError(_)) => {
+            tracing::error!("[auth] key lookup failed: {}", e);
+            Err(Status::unavailable("Authentication temporarily unavailable"))
         }
+        Err(e) => Err(Status::unauthenticated(e.to_string())),
     }
 }
 
@@ -60,7 +73,7 @@ impl OracleService for GrpcOracleService {
         &self,
         request: Request<PriceRequest>,
     ) -> Result<Response<PriceResponse>, Status> {
-        self.check_auth(&request)?;
+        self.check_auth(&request).await?;
         let inner = request.into_inner();
         let symbol = validate_symbol(&inner.symbol).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
@@ -115,21 +128,23 @@ impl OracleService for GrpcOracleService {
         &self,
         request: Request<StreamRequest>,
     ) -> Result<Response<Self::StreamPricesStream>, Status> {
-        self.check_auth(&request)?;
+        let key = request_key(&request)?;
+        authenticate(&self.auth, &key).await?;
         let inner = request.into_inner();
         let target_symbol =
             validate_symbol(&inner.symbol).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let every = (inner.interval_ms > 0).then(|| Duration::from_millis(inner.interval_ms as u64));
 
         let rx = self.feed.broadcast_tx.subscribe();
-        Ok(Response::new(Box::pin(price_stream(rx, target_symbol, every))))
+        let stream = price_stream(rx, target_symbol, every, self.auth.clone(), key);
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn get_candles(
         &self,
         request: Request<CandleRequest>,
     ) -> Result<Response<CandleResponse>, Status> {
-        self.check_auth(&request)?;
+        self.check_auth(&request).await?;
         let inner = request.into_inner();
         let symbol = validate_symbol(&inner.symbol).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
@@ -173,7 +188,7 @@ impl OracleService for GrpcOracleService {
         &self,
         request: Request<StatsRequest>,
     ) -> Result<Response<StatsResponse>, Status> {
-        self.check_auth(&request)?;
+        self.check_auth(&request).await?;
         let inner = request.into_inner();
         let symbol = validate_symbol(&inner.symbol).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
@@ -209,7 +224,7 @@ impl OracleService for GrpcOracleService {
         &self,
         request: Request<TicksRequest>,
     ) -> Result<Response<TicksResponse>, Status> {
-        self.check_auth(&request)?;
+        self.check_auth(&request).await?;
         let inner = request.into_inner();
         let symbol = validate_symbol(&inner.symbol).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
@@ -235,7 +250,13 @@ impl OracleService for GrpcOracleService {
     }
 }
 
+
+/// How often an open stream re-checks its API key. A key revoked mid-stream
+/// ends the stream with UNAUTHENTICATED within this time.
+pub const STREAM_AUTH_RECHECK: Duration = Duration::from_secs(1);
+
 enum Wake {
+    Recheck,
     Due,
     Msg(Result<crate::feed::PriceTickEvent, RecvError>),
 }
@@ -251,18 +272,24 @@ fn price_stream(
     mut rx: broadcast::Receiver<crate::feed::PriceTickEvent>,
     symbol: String,
     every: Option<Duration>,
+    auth: AuthManager,
+    key: String,
 ) -> impl Stream<Item = Result<PriceTick, Status>> + Send + 'static {
     async_stream::try_stream! {
+        let mut recheck = tokio::time::interval_at(Instant::now() + STREAM_AUTH_RECHECK, STREAM_AUTH_RECHECK);
+        recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut pending: Option<PriceTick> = None;
         let mut next_send = Instant::now();
 
         loop {
             let due = pending.is_some();
             let wake = tokio::select! {
+                _ = recheck.tick() => Wake::Recheck,
                 _ = tokio::time::sleep_until(next_send), if due => Wake::Due,
                 m = rx.recv() => Wake::Msg(m),
             };
             match wake {
+                Wake::Recheck => authenticate(&auth, &key).await?,
                 Wake::Due => {
                     if let (Some(tick), Some(d)) = (pending.take(), every) {
                         next_send = Instant::now() + d;
@@ -313,14 +340,18 @@ mod tests {
         crate::feed::PriceTickEvent { symbol: sym.into(), price, timestamp: price as i64, source: "t".into() }
     }
 
-    async fn open_stream(interval_ms: u32) -> (FeedCoordinator, <GrpcOracleService as OracleService>::StreamPricesStream) {
+    async fn open_stream(
+        interval_ms: u32,
+    ) -> (FeedCoordinator, AuthManager, String, <GrpcOracleService as OracleService>::StreamPricesStream) {
         let db = DbManager::in_memory().unwrap();
         let auth = AuthManager::new(db.clone()).unwrap();
         let feed = FeedCoordinator::new(db);
         let svc = GrpcOracleService::new(feed.clone(), auth.clone());
-        let req = authed(&auth, StreamRequest { symbol: "SOL/USD".into(), interval_ms });
+        let (id, secret) = auth.create_key("stream-test", None).unwrap();
+        let mut req = Request::new(StreamRequest { symbol: "SOL/USD".into(), interval_ms });
+        req.metadata_mut().insert("x-api-key", secret.parse().unwrap());
         let stream = svc.stream_prices(req).await.unwrap().into_inner();
-        (feed, stream)
+        (feed, auth, id, stream)
     }
 
     async fn next_within<S: Stream<Item = Result<PriceTick, Status>> + Unpin>(s: &mut S, ms: u64) -> Option<Result<PriceTick, Status>> {
@@ -329,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_interval_zero_sends_every_tick_immediately() {
-        let (feed, mut stream) = open_stream(0).await;
+        let (feed, _auth, _id, mut stream) = open_stream(0).await;
         for p in [1.0, 2.0, 3.0] {
             feed.broadcast_tx.send(ev("SOL/USD", p)).unwrap();
             feed.broadcast_tx.send(ev("BTC/USD", p)).unwrap(); // other symbols filtered out
@@ -342,7 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_interval_throttles_to_newest() {
-        let (feed, mut stream) = open_stream(300).await;
+        let (feed, _auth, _id, mut stream) = open_stream(300).await;
         let t0 = std::time::Instant::now();
 
         // First tick goes out at once
@@ -365,6 +396,19 @@ mod tests {
         // After a quiet period longer than the interval, a tick goes out at once
         feed.broadcast_tx.send(ev("SOL/USD", 5.0)).unwrap();
         assert_eq!(next_within(&mut stream, 100).await.unwrap().unwrap().price, 5.0);
+    }
+
+    #[tokio::test]
+    async fn test_stream_ends_when_key_revoked() {
+        let (feed, auth, id, mut stream) = open_stream(0).await;
+        feed.broadcast_tx.send(ev("SOL/USD", 1.0)).unwrap();
+        assert!(next_within(&mut stream, 100).await.unwrap().is_ok());
+
+        assert!(auth.revoke_key(&id).unwrap());
+        let ms = STREAM_AUTH_RECHECK.as_millis() as u64 + 500;
+        let err = next_within(&mut stream, ms).await.expect("stream must end with an error").unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert!(next_within(&mut stream, 100).await.is_none(), "stream closed after the error");
     }
 
     #[tokio::test]

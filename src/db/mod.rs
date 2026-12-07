@@ -3,6 +3,11 @@ pub mod schema;
 
 use rusqlite::{Connection, Result};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long a statement waits for another connection's write lock (e.g. the
+/// `mso key` CLI writing to the same file) before failing with SQLITE_BUSY.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct DbManager {
@@ -12,6 +17,7 @@ pub struct DbManager {
 impl DbManager {
     pub fn new(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         schema::init_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
