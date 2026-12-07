@@ -209,6 +209,16 @@ A client that falls more than 1,024 ticks behind skips ahead to the newest ones 
 
 ---
 
+## Durability
+
+Ticks are written to SQLite in batches: one transaction per second, or per 1,000 ticks if that comes first. Reads and rollups run on a blocking-thread pool, so a slow query never stalls the feeds or other requests.
+
+- **Clean stop** (Ctrl-C, or SIGTERM from `docker stop` / `systemctl stop`): queued ticks are flushed before exit. Nothing is lost.
+- **Hard crash** (SIGKILL, OOM kill, panic): the batch still in memory is lost, at most about 1 second of ticks. Committed data is safe.
+- **Power loss**: SQLite runs in WAL mode with `synchronous = NORMAL`, so the last few commits can roll back, but the database is never corrupted.
+
+Lost ticks are not re-fetched. The 1-minute candle for that second is built from the ticks that did arrive.
+
 ## Deployment on Raspberry Pi 5 with Cloudflare Tunnel
 
 ### Systemd Service (`/etc/systemd/system/mso.service`)
