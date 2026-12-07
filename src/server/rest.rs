@@ -299,7 +299,7 @@ async fn scalar_docs_handler() -> Html<&'static str> {
             ],
             "metaData": {
               "title": "Metasquare Oracle (mso) API",
-              "description": "High-performance multi-tier oracle microservice"
+              "description": "Self-hosted multi-source price oracle"
             }
           }'
         ></script>
@@ -315,7 +315,7 @@ async fn openapi_handler() -> impl IntoResponse {
         "info": {
             "title": "Metasquare Oracle (mso) API",
             "version": "0.1.0",
-            "description": "High-performance, multi-tier, self-hosted oracle microservice running on Raspberry Pi 5 with NVMe SSD. Ingests Fast Tier (SOL/USD 1s) and Standard Tier (60s Batch) feeds with SQLite WAL and time-series pyramid rollups."
+            "description": "Self-hosted multi-source price oracle running on a Raspberry Pi 5 with NVMe SSD. Ingests a fast tier (SOL/USD, 1s) and a standard tier (60s batches), stored in SQLite with time-series rollups. Not latency-benchmarked."
         },
         "servers": [
             { "url": "https://oracle-api.metasquare.tech", "description": "Production Node (Raspberry Pi 5)" },
@@ -460,7 +460,7 @@ async fn openapi_handler() -> impl IntoResponse {
                 "get": {
                     "tags": ["Market Data"],
                     "summary": "Get latest spot price",
-                    "description": "Returns the latest real-time or cached spot price for a supported ticker. Sub-millisecond response served from L1 in-memory cache with fallback to SQLite WAL.",
+                    "description": "Returns the latest real-time or cached spot price for a supported ticker. Served from the in-memory cache, falling back to SQLite when the cached entry is older than the allowed age.",
                     "security": [
                         { "ApiKeyHeader": [] },
                         { "BearerAuth": [] },
@@ -483,7 +483,7 @@ async fn openapi_handler() -> impl IntoResponse {
                             "in": "query",
                             "required": false,
                             "schema": { "type": "integer", "format": "int64" },
-                            "description": "Requested max cache age in milliseconds (clamped to feed resolution: min 1,000ms for SOL, 60,000ms for standard)"
+                            "description": "Requested max cache age in milliseconds (raised to at least the feed interval: 1,000ms for SOL, 60,000ms for standard; no upper bound)"
                         },
                         {
                             "name": "key",
