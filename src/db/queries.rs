@@ -91,9 +91,15 @@ pub fn get_recent_ticks(conn: &Connection, symbol: &str, limit: i32) -> Result<V
 }
 
 pub fn get_candles(conn: &Connection, table: &str, symbol: &str, limit: i32) -> Result<Vec<CandleRecord>> {
+    // "1s" candles are the raw ticks themselves: one-tick OHLC bars.
+    let cols = if table == "ticks" {
+        "t, price, price, price, price, price, 1"
+    } else {
+        "t, open, high, low, close, twap, tick_count"
+    };
     let sql = format!(
-        "SELECT t, open, high, low, close, twap, tick_count FROM {} WHERE symbol = ?1 ORDER BY t DESC LIMIT ?2",
-        table
+        "SELECT {} FROM {} WHERE symbol = ?1 ORDER BY t DESC LIMIT ?2",
+        cols, table
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![symbol, limit], |row| {
@@ -465,6 +471,17 @@ mod tests {
         }
         let bytes: i64 = conn.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0)).unwrap();
         println!("db size at full retention: {:.1} MB", bytes as f64 / 1e6);
+    }
+
+    #[test]
+    fn test_candles_for_1s_interval_are_ticks() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        insert_tick(&conn, "SOL/USD", 1_000, 150.0, "test").unwrap();
+        insert_tick(&conn, "SOL/USD", 2_000, 151.0, "test").unwrap();
+        let c = get_candles(&conn, "ticks", "SOL/USD", 10).expect("1s candles must not error");
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[1].open, c[1].high, c[1].low, c[1].close, c[1].tick_count), (151.0, 151.0, 151.0, 151.0, 1));
     }
 
     #[test]
