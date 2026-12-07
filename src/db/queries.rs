@@ -233,68 +233,68 @@ pub fn run_downsampling_rollups(conn: &Connection) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
+    run_downsampling_rollups_at(conn, now)
+}
 
+pub fn run_downsampling_rollups_at(conn: &Connection, now: i64) -> Result<()> {
     let retention = &crate::config::get().retention;
-    let one_day_ago = now - retention.ticks_ms();
-    let seven_days_ago = now - retention.candles_1m_ms();
-    let ninety_days_ago = now - retention.candles_1h_ms();
+    let ticks_cutoff = now - retention.ticks_ms();
+    let m1_cutoff = now - retention.candles_1m_ms();
+    let h1_cutoff = now - retention.candles_1h_ms();
 
-    // 1. Rollup raw ticks into completed 1-minute candles
-    conn.execute_batch(
+    // Each level is rebuilt only from buckets that are (a) closed, so the candle is
+    // final, and (b) still fully retained in the source table. The bucket that
+    // straddles a retention line was written while it was whole and is left alone:
+    // rebuilding it from a half-pruned source would overwrite a correct candle
+    // (and, at the 1h -> 1d level, the permanent archive) with a truncated one.
+    let tx = conn.unchecked_transaction()?;
+    rollup_level(&tx, "ticks", "candles_1m", 60_000, ticks_cutoff, now)?;
+    rollup_level(&tx, "candles_1m", "candles_1h", 3_600_000, m1_cutoff, now)?;
+    rollup_level(&tx, "candles_1h", "candles_1d", 86_400_000, h1_cutoff, now)?;
+
+    // Cascade prune older partitions (candles_1d is a permanent archive)
+    tx.execute("DELETE FROM ticks WHERE t < ?1", params![ticks_cutoff])?;
+    tx.execute("DELETE FROM candles_1m WHERE t < ?1", params![m1_cutoff])?;
+    tx.execute("DELETE FROM candles_1h WHERE t < ?1", params![h1_cutoff])?;
+    tx.commit()
+}
+
+/// Aggregates `src` rows into `bucket_ms` candles in `dst`, for buckets that start at
+/// or after `retained_from` (rounded up) and end at or before `now` (rounded down).
+/// Open/close come from the first/last source row via primary-key joins on
+/// (symbol, t), instead of a correlated subquery per bucket.
+fn rollup_level(conn: &Connection, src: &str, dst: &str, bucket_ms: i64, retained_from: i64, now: i64) -> Result<usize> {
+    let from = retained_from.div_euclid(bucket_ms) * bucket_ms
+        + if retained_from.rem_euclid(bucket_ms) == 0 { 0 } else { bucket_ms };
+    let to = now.div_euclid(bucket_ms) * bucket_ms;
+    if from >= to {
+        return Ok(0);
+    }
+    // Raw ticks carry one price; candle tables carry OHLC + twap + count.
+    let (open, close, high, low, twap, count) = if src == "ticks" {
+        ("o.price", "c.price", "MAX(price)", "MIN(price)", "AVG(price)", "COUNT(*)")
+    } else {
+        ("o.open", "c.close", "MAX(high)", "MIN(low)", "AVG(twap)", "SUM(tick_count)")
+    };
+    let sql = format!(
         r#"
-        INSERT OR REPLACE INTO candles_1m (symbol, t, open, high, low, close, twap, tick_count)
-        SELECT 
-            symbol,
-            (t / 60000) * 60000 AS minute_t,
-            (SELECT price FROM ticks t_in WHERE t_in.symbol = ticks.symbol AND t_in.t >= (ticks.t / 60000) * 60000 AND t_in.t < ((ticks.t / 60000) + 1) * 60000 ORDER BY t_in.t ASC LIMIT 1) AS open,
-            MAX(price) AS high,
-            MIN(price) AS low,
-            (SELECT price FROM ticks t_in WHERE t_in.symbol = ticks.symbol AND t_in.t >= (ticks.t / 60000) * 60000 AND t_in.t < ((ticks.t / 60000) + 1) * 60000 ORDER BY t_in.t DESC LIMIT 1) AS close,
-            AVG(price) AS twap,
-            COUNT(*) AS tick_count
-        FROM ticks
-        WHERE t < (strftime('%s', 'now') * 1000) - 60000
-        GROUP BY symbol, minute_t;
-
-        -- 2. Rollup completed 1-minute candles into 1-hour candles
-        INSERT OR REPLACE INTO candles_1h (symbol, t, open, high, low, close, twap, tick_count)
-        SELECT 
-            symbol,
-            (t / 3600000) * 3600000 AS hour_t,
-            (SELECT open FROM candles_1m c_in WHERE c_in.symbol = candles_1m.symbol AND c_in.t >= (candles_1m.t / 3600000) * 3600000 AND c_in.t < ((candles_1m.t / 3600000) + 1) * 3600000 ORDER BY c_in.t ASC LIMIT 1),
-            MAX(high),
-            MIN(low),
-            (SELECT close FROM candles_1m c_in WHERE c_in.symbol = candles_1m.symbol AND c_in.t >= (candles_1m.t / 3600000) * 3600000 AND c_in.t < ((candles_1m.t / 3600000) + 1) * 3600000 ORDER BY c_in.t DESC LIMIT 1),
-            AVG(twap),
-            SUM(tick_count)
-        FROM candles_1m
-        WHERE t < (strftime('%s', 'now') * 1000) - 3600000
-        GROUP BY symbol, hour_t;
-
-        -- 3. Rollup completed 1-hour candles into 1-day candles
-        INSERT OR REPLACE INTO candles_1d (symbol, t, open, high, low, close, twap, tick_count)
-        SELECT 
-            symbol,
-            (t / 86400000) * 86400000 AS day_t,
-            (SELECT open FROM candles_1h c_in WHERE c_in.symbol = candles_1h.symbol AND c_in.t >= (candles_1h.t / 86400000) * 86400000 AND c_in.t < ((candles_1h.t / 86400000) + 1) * 86400000 ORDER BY c_in.t ASC LIMIT 1),
-            MAX(high),
-            MIN(low),
-            (SELECT close FROM candles_1h c_in WHERE c_in.symbol = candles_1h.symbol AND c_in.t >= (candles_1h.t / 86400000) * 86400000 AND c_in.t < ((candles_1h.t / 86400000) + 1) * 86400000 ORDER BY c_in.t DESC LIMIT 1),
-            AVG(twap),
-            SUM(tick_count)
-        FROM candles_1h
-        WHERE t < (strftime('%s', 'now') * 1000) - 86400000
-        GROUP BY symbol, day_t;
+        WITH b AS (
+            SELECT symbol, (t / {bucket}) * {bucket} AS bt, MIN(t) AS t0, MAX(t) AS t1,
+                   {high} AS hi, {low} AS lo, {twap} AS tw, {count} AS n
+            FROM {src}
+            WHERE t >= ?1 AND t < ?2
+            GROUP BY symbol, bt
+        )
+        INSERT OR REPLACE INTO {dst} (symbol, t, open, high, low, close, twap, tick_count)
+        SELECT b.symbol, b.bt, {open}, b.hi, b.lo, {close}, b.tw, b.n
+        FROM b
+        JOIN {src} o ON o.symbol = b.symbol AND o.t = b.t0
+        JOIN {src} c ON c.symbol = b.symbol AND c.t = b.t1
         "#,
-    )?;
-
-    // 4. Cascade Prune Older Partitions
-    conn.execute("DELETE FROM ticks WHERE t < ?1", params![one_day_ago])?;
-    conn.execute("DELETE FROM candles_1m WHERE t < ?1", params![seven_days_ago])?;
-    conn.execute("DELETE FROM candles_1h WHERE t < ?1", params![ninety_days_ago])?;
-    // Note: candles_1d is never pruned (permanent time-series archive)
-
-    Ok(())
+        bucket = bucket_ms, src = src, dst = dst, open = open, close = close,
+        high = high, low = low, twap = twap, count = count,
+    );
+    conn.execute(&sql, params![from, to])
 }
 
 #[cfg(test)]
@@ -339,6 +339,93 @@ mod tests {
         assert_eq!(stats.current_price, 160.0);
         // (160 - 150) / 150 * 100 = 6.666...%
         assert!((stats.return_pct - 6.6666).abs() < 0.01);
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+    }
+
+    fn candle_at(conn: &Connection, table: &str, symbol: &str, t: i64) -> Option<(f64, f64, i32)> {
+        conn.query_row(
+            &format!("SELECT open, close, tick_count FROM {} WHERE symbol = ?1 AND t = ?2", table),
+            params![symbol, t],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+    }
+
+    /// A finished candle must not be rewritten from a partly pruned source bucket.
+    /// The ticks of the minute that straddles the 24h retention line are pruned in
+    /// two steps; the 1m candle built while the minute was whole must survive.
+    #[test]
+    fn test_rollup_does_not_rewrite_candles_at_retention_edge() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let ret = crate::config::get().retention.ticks_ms();
+        let now = now_ms();
+        // A minute that will straddle the retention line ~2 minutes from "now"
+        let edge_minute = ((now - ret) / 60_000 + 1) * 60_000;
+        for (i, p) in [(0, 10.0), (20_000, 11.0), (40_000, 12.0), (59_000, 13.0)] {
+            insert_tick(&conn, "BTC/USD", edge_minute + i, p, "test").unwrap();
+        }
+        run_downsampling_rollups(&conn).unwrap();
+        assert_eq!(candle_at(&conn, "candles_1m", "BTC/USD", edge_minute), Some((10.0, 13.0, 4)));
+
+        // Time passes: the retention line moves into the middle of that minute
+        let later = edge_minute + 30_000 + ret;
+        run_downsampling_rollups_at(&conn, later).unwrap();
+        let left: i32 = conn.query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 2, "the older half of the minute was pruned");
+        // The next run must not rebuild it from the surviving half
+        run_downsampling_rollups_at(&conn, later).unwrap();
+        assert_eq!(
+            candle_at(&conn, "candles_1m", "BTC/USD", edge_minute),
+            Some((10.0, 13.0, 4)),
+            "finished 1m candle was overwritten from a partly pruned minute"
+        );
+    }
+
+    /// The permanent daily archive must not shrink as hourly candles age out.
+    #[test]
+    fn test_daily_archive_survives_hourly_pruning() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let now = now_ms();
+        let day = (now / 86_400_000 - 3) * 86_400_000;
+        let ret = crate::config::get().retention.candles_1h_ms();
+        for h in 0..24 {
+            conn.execute(
+                "INSERT INTO candles_1h (symbol, t, open, high, low, close, twap, tick_count) VALUES ('BTC/USD', ?1, ?2, ?2, ?2, ?2, ?2, 60)",
+                params![day + h * 3_600_000, 100.0 + h as f64],
+            )
+            .unwrap();
+        }
+        run_downsampling_rollups(&conn).unwrap();
+        assert_eq!(candle_at(&conn, "candles_1d", "BTC/USD", day), Some((100.0, 123.0, 1440)));
+
+        // Months later, the first 12 hours of that day age out of candles_1h
+        let later = day + 12 * 3_600_000 + ret;
+        run_downsampling_rollups_at(&conn, later).unwrap();
+        let left: i32 = conn.query_row("SELECT COUNT(*) FROM candles_1h", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 12, "the first half of the day was pruned");
+        run_downsampling_rollups_at(&conn, later).unwrap();
+        assert_eq!(
+            candle_at(&conn, "candles_1d", "BTC/USD", day),
+            Some((100.0, 123.0, 1440)),
+            "permanent 1d candle was truncated after hourly pruning"
+        );
+    }
+
+    /// Candles are only written for buckets that have fully closed.
+    #[test]
+    fn test_rollup_skips_open_bucket() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let now = now_ms();
+        let cur = (now / 60_000) * 60_000;
+        insert_tick(&conn, "BTC/USD", cur, 1.0, "test").unwrap();
+        run_downsampling_rollups(&conn).unwrap();
+        assert_eq!(candle_at(&conn, "candles_1m", "BTC/USD", cur), None);
     }
 
     #[test]
