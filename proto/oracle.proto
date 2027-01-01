@@ -34,7 +34,7 @@ message PriceResponse {
 
 message StreamRequest {
   string symbol = 1;
-  uint32 interval_ms = 2;
+  uint32 interval_ms = 2;          // 0/unset: every tick at once. N: at most one tick per N ms (newest wins)
 }
 
 message PriceTick {
