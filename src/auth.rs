@@ -1,8 +1,7 @@
-use dashmap::DashMap;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::clock::now_ms;
 use crate::config::MAX_ACTIVE_KEYS;
 use crate::db::queries::{self, ApiKeyRecord};
 use crate::db::DbManager;
@@ -32,69 +31,35 @@ pub enum AuthError {
     DatabaseError(String),
 }
 
+/// API keys live only in SQLite; there is no in-memory key cache.
+///
+/// Every check reads the key's row, so a key revoked or created by any process
+/// (including the `mso key` CLI, which opens its own connection) takes effect
+/// on the very next request. A failed lookup rejects the request: auth fails
+/// closed.
 #[derive(Clone)]
 pub struct AuthManager {
     db: DbManager,
-    // Key: SHA256 hex string -> ApiKeyMetadata
-    cache: Arc<DashMap<String, ApiKeyMetadata>>,
 }
 
 impl AuthManager {
-    pub fn new(db: DbManager) -> Result<Self, AuthError> {
-        let auth = Self {
-            db,
-            cache: Arc::new(DashMap::new()),
-        };
-        auth.reload_cache()?;
-        Ok(auth)
+    pub fn new(db: DbManager) -> Self {
+        Self { db }
     }
 
-    pub fn reload_cache(&self) -> Result<(), AuthError> {
-        let keys = self
-            .db
-            .with_conn(|conn| queries::list_all_keys(conn))
-            .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
-
-        self.cache.clear();
-        for k in keys {
-            self.cache.insert(
-                k.key_hash,
-                ApiKeyMetadata {
-                    id: k.id,
-                    app_name: k.app_name,
-                    expires_at: k.expires_at,
-                    is_revoked: k.is_revoked,
-                },
-            );
-        }
-        Ok(())
-    }
-
-    pub fn authenticate(&self, raw_key: &str) -> Result<ApiKeyMetadata, AuthError> {
-        if raw_key.trim().is_empty() {
+    pub async fn authenticate(&self, raw_key: &str) -> Result<ApiKeyMetadata, AuthError> {
+        let raw_key = raw_key.trim();
+        if raw_key.is_empty() {
             return Err(AuthError::MissingKey);
         }
-
-        let hash = hash_key(raw_key.trim());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-
-        if let Some(entry) = self.cache.get(&hash) {
-            let meta = entry.value();
-            if meta.is_revoked {
-                return Err(AuthError::RevokedKey);
-            }
-            if let Some(exp) = meta.expires_at {
-                if now > exp {
-                    return Err(AuthError::ExpiredKey);
-                }
-            }
-            return Ok(meta.clone());
-        }
-
-        Err(AuthError::InvalidKey)
+        let hash = hash_key(raw_key);
+        let rec = self
+            .db
+            .call_auth(move |conn| queries::get_key_by_hash(conn, &hash))
+            .await
+            .map_err(|e| AuthError::DatabaseError(e.to_string()))?
+            .ok_or(AuthError::InvalidKey)?;
+        check_key(rec, now_ms())
     }
 
     pub fn create_key(
@@ -115,10 +80,7 @@ impl AuthManager {
         let raw_secret = format!("pnl_live_{}", Uuid::new_v4().simple());
         let key_hash = hash_key(&raw_secret);
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now = now_ms();
 
         let expires_at = ttl_ms.map(|ttl| now + ttl);
 
@@ -127,16 +89,6 @@ impl AuthManager {
                 queries::insert_api_key(conn, &id, app_name, &key_hash, now, expires_at)
             })
             .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
-
-        self.cache.insert(
-            key_hash,
-            ApiKeyMetadata {
-                id: id.clone(),
-                app_name: app_name.to_string(),
-                expires_at,
-                is_revoked: false,
-            },
-        );
 
         Ok((id, raw_secret))
     }
@@ -147,9 +99,6 @@ impl AuthManager {
             .with_conn(|conn| queries::revoke_api_key(conn, id))
             .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
 
-        if revoked {
-            self.reload_cache()?;
-        }
         Ok(revoked)
     }
 
@@ -158,6 +107,21 @@ impl AuthManager {
             .with_conn(|conn| queries::list_all_keys(conn))
             .map_err(|e| AuthError::DatabaseError(e.to_string()))
     }
+}
+
+fn check_key(rec: ApiKeyRecord, now: i64) -> Result<ApiKeyMetadata, AuthError> {
+    if rec.is_revoked {
+        return Err(AuthError::RevokedKey);
+    }
+    if rec.expires_at.is_some_and(|exp| now >= exp) {
+        return Err(AuthError::ExpiredKey);
+    }
+    Ok(ApiKeyMetadata {
+        id: rec.id,
+        app_name: rec.app_name,
+        expires_at: rec.expires_at,
+        is_revoked: rec.is_revoked,
+    })
 }
 
 pub fn hash_key(raw_key: &str) -> String {
@@ -170,10 +134,10 @@ pub fn hash_key(raw_key: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_auth_workflow() {
+    #[tokio::test]
+    async fn test_auth_workflow() {
         let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db).unwrap();
+        let auth = AuthManager::new(db);
 
         // 1. Create key
         let (id, secret) = auth.create_key("test-app", Some(60_000)).unwrap();
@@ -181,25 +145,25 @@ mod tests {
         assert!(secret.starts_with("pnl_live_"));
 
         // 2. Authenticate valid key
-        let meta = auth.authenticate(&secret).unwrap();
+        let meta = auth.authenticate(&secret).await.unwrap();
         assert_eq!(meta.id, id);
         assert_eq!(meta.app_name, "test-app");
 
         // 3. Authenticate invalid key
-        assert!(matches!(auth.authenticate("invalid_key"), Err(AuthError::InvalidKey)));
+        assert!(matches!(auth.authenticate("invalid_key").await, Err(AuthError::InvalidKey)));
 
         // 4. Revoke key
         let revoked = auth.revoke_key(&id).unwrap();
         assert!(revoked);
 
         // 5. Authenticate revoked key
-        assert!(matches!(auth.authenticate(&secret), Err(AuthError::RevokedKey)));
+        assert!(matches!(auth.authenticate(&secret).await, Err(AuthError::RevokedKey)));
     }
 
     #[test]
     fn test_quota_limit() {
         let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db).unwrap();
+        let auth = AuthManager::new(db);
 
         for i in 0..MAX_ACTIVE_KEYS {
             let res = auth.create_key(&format!("app_{}", i), None);
@@ -209,5 +173,55 @@ mod tests {
         // 101th key should fail quota
         let overflow = auth.create_key("overflow", None);
         assert!(matches!(overflow, Err(AuthError::QuotaExceeded(_))));
+    }
+
+    fn temp_db_path() -> String {
+        std::env::temp_dir()
+            .join(format!("mso-auth-test-{}.db", Uuid::new_v4().simple()))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The server and the `mso key` CLI are separate processes with separate
+    /// connections to one file. Changes made by the CLI apply immediately.
+    #[tokio::test]
+    async fn test_cli_changes_apply_to_running_server_immediately() {
+        let path = temp_db_path();
+        let server = AuthManager::new(DbManager::new(&path).unwrap());
+        let cli = AuthManager::new(DbManager::new(&path).unwrap());
+
+        let (id, secret) = cli.create_key("new-app", None).unwrap();
+        assert!(server.authenticate(&secret).await.is_ok(), "new key works without restart");
+
+        assert!(cli.revoke_key(&id).unwrap());
+        assert!(
+            matches!(server.authenticate(&secret).await, Err(AuthError::RevokedKey)),
+            "revoked key still accepted by the running server"
+        );
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path, ext));
+        }
+    }
+
+    #[test]
+    fn test_key_is_expired_at_its_expiry_instant() {
+        let rec = || ApiKeyRecord {
+            id: "k".into(),
+            app_name: "a".into(),
+            key_hash: "h".into(),
+            created_at: 0,
+            expires_at: Some(1_000),
+            is_revoked: false,
+        };
+        assert!(check_key(rec(), 999).is_ok());
+        assert!(matches!(check_key(rec(), 1_000), Err(AuthError::ExpiredKey)));
+    }
+
+    #[tokio::test]
+    async fn test_expired_key_rejected() {
+        let db = DbManager::in_memory().unwrap();
+        let auth = AuthManager::new(db);
+        let (_, secret) = auth.create_key("short", Some(-1)).unwrap();
+        assert!(matches!(auth.authenticate(&secret).await, Err(AuthError::ExpiredKey)));
     }
 }

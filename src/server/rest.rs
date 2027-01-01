@@ -49,7 +49,7 @@ pub struct StatsQuery {
     pub key: Option<String>,
 }
 
-fn authenticate_request(headers: &HeaderMap, query_key: Option<&str>, auth: &AuthManager) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+async fn authenticate_request(headers: &HeaderMap, query_key: Option<&str>, auth: &AuthManager) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     let key = headers
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
@@ -62,8 +62,16 @@ fn authenticate_request(headers: &HeaderMap, query_key: Option<&str>, auth: &Aut
         .or(query_key);
 
     match key {
-        Some(k) => match auth.authenticate(k) {
+        Some(k) => match auth.authenticate(k).await {
             Ok(_) => Ok(()),
+            // Fail closed, but don't tell the client its key is bad when the DB is
+            Err(e @ crate::auth::AuthError::DatabaseError(_)) => {
+                tracing::error!("[auth] key lookup failed: {}", e);
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "Authentication temporarily unavailable" })),
+                ))
+            }
             Err(e) => Err((
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "error": e.to_string() })),
@@ -110,7 +118,7 @@ async fn get_price_handler(
     headers: HeaderMap,
     Query(query): Query<PriceQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth).await {
         return auth_err.into_response();
     }
 
@@ -168,7 +176,7 @@ async fn get_ticks_handler(
     headers: HeaderMap,
     Query(query): Query<TicksQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth).await {
         return auth_err.into_response();
     }
 
@@ -196,7 +204,7 @@ async fn get_candles_handler(
     headers: HeaderMap,
     Query(query): Query<CandlesQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth).await {
         return auth_err.into_response();
     }
 
@@ -231,7 +239,7 @@ async fn get_stats_handler(
     headers: HeaderMap,
     Query(query): Query<StatsQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth).await {
         return auth_err.into_response();
     }
 
@@ -667,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn test_rest_endpoints() {
         let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db.clone()).unwrap();
+        let auth = AuthManager::new(db.clone());
         let feed = FeedCoordinator::new(db.clone());
 
         // Create an API key

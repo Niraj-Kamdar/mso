@@ -153,12 +153,7 @@ impl FeedCoordinator {
     }
 }
 
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
+pub use crate::clock::now_ms;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 

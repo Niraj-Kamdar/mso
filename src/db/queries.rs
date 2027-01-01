@@ -175,6 +175,24 @@ pub fn get_stats(conn: &Connection, symbol: &str, window_ms: u64) -> Result<Opti
     }
 }
 
+pub fn get_key_by_hash(conn: &Connection, key_hash: &str) -> Result<Option<ApiKeyRecord>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, app_name, key_hash, created_at, expires_at, is_revoked FROM api_keys WHERE key_hash = ?1",
+    )?;
+    let mut rows = stmt.query(params![key_hash])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(ApiKeyRecord {
+            id: row.get(0)?,
+            app_name: row.get(1)?,
+            key_hash: row.get(2)?,
+            created_at: row.get(3)?,
+            expires_at: row.get(4)?,
+            is_revoked: row.get::<_, i32>(5)? != 0,
+        })),
+        None => Ok(None),
+    }
+}
+
 pub fn count_active_keys(conn: &Connection) -> Result<usize> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
