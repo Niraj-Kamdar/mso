@@ -1,4 +1,5 @@
 mod auth;
+mod clock;
 mod config;
 mod db;
 mod feed;
@@ -7,7 +8,7 @@ mod server;
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
-use tracing::{info, warn, Level};
+use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use auth::AuthManager;
@@ -66,7 +67,7 @@ enum KeyCommands {
         #[arg(long, help = "Time-to-live in days (omit for unlimited duration)")]
         ttl_days: Option<i64>,
 
-        #[arg(long, default_value = "oracle.db")]
+        #[arg(long, env = "MSO_DB_PATH", default_value = "oracle.db")]
         db: String,
     },
     /// Revoke an existing API key by its Key ID
@@ -74,12 +75,12 @@ enum KeyCommands {
         #[arg(long, help = "The Key ID to revoke (e.g. key_xxx)")]
         id: String,
 
-        #[arg(long, default_value = "oracle.db")]
+        #[arg(long, env = "MSO_DB_PATH", default_value = "oracle.db")]
         db: String,
     },
     /// List all registered API keys
     List {
-        #[arg(long, default_value = "oracle.db")]
+        #[arg(long, env = "MSO_DB_PATH", default_value = "oracle.db")]
         db: String,
     },
 }
@@ -137,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
 
             let db_mgr = DbManager::new(&db)?;
-            let auth_mgr = AuthManager::new(db_mgr.clone())?;
+            let auth_mgr = AuthManager::new(db_mgr.clone());
 
             // Check if any keys exist. If not, auto-generate initial bootstrap key
             let existing_keys = auth_mgr.list_keys()?;
@@ -155,6 +156,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 info!("{} API keys registered (checked against SQLite on every request).", existing_keys.len());
             }
 
+            // Parsed before anything starts, so a bad address fails with nothing queued
+            let http_sock: SocketAddr = http_addr.parse()?;
+            let grpc_sock: SocketAddr = grpc_addr.parse()?;
+
             let feed_coord = FeedCoordinator::new(db_mgr.clone());
 
             // Start Ingestion Feeds
@@ -163,23 +168,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Start Continuous Downsampling Worker
             start_downsampler(db_mgr);
 
-            let http_sock: SocketAddr = http_addr.parse()?;
-            let grpc_sock: SocketAddr = grpc_addr.parse()?;
+            let feeds = feed_coord.clone();
+            let served = run_servers(feed_coord, auth_mgr, http_sock, grpc_sock, async {
+                info!("{} received, shutting down", shutdown_signal().await);
+            })
+            .await;
 
-            let flusher = feed_coord.clone();
-            tokio::select! {
-                res = run_servers(feed_coord, auth_mgr, http_sock, grpc_sock) => res?,
-                sig = shutdown_signal() => info!("{} received, shutting down", sig),
+            // Whatever ended the servers: stop the feeds, then commit what is queued.
+            feeds.stop().await;
+            let flushed = feeds.flush().await;
+            match &flushed {
+                Ok(()) => info!("Pending ticks flushed to SQLite. Bye."),
+                Err(e) => error!("Shutdown flush failed: {}", e),
             }
-            // Commit ticks still queued in memory before the process exits.
-            flusher.flush().await;
-            info!("Pending ticks flushed to SQLite. Bye.");
+            served?;
+            flushed?;
         }
 
         Commands::Key { action } => match action {
             KeyCommands::Create { app, ttl_days, db } => {
                 let db_mgr = DbManager::new(&db)?;
-                let auth_mgr = AuthManager::new(db_mgr)?;
+                let auth_mgr = AuthManager::new(db_mgr);
 
                 let ttl_ms = ttl_days.map(|d| d * 24 * 60 * 60 * 1000);
                 match auth_mgr.create_key(&app, ttl_ms) {
@@ -205,7 +214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             KeyCommands::Revoke { id, db } => {
                 let db_mgr = DbManager::new(&db)?;
-                let auth_mgr = AuthManager::new(db_mgr)?;
+                let auth_mgr = AuthManager::new(db_mgr);
 
                 match auth_mgr.revoke_key(&id) {
                     Ok(true) => {
@@ -222,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             KeyCommands::List { db } => {
                 let db_mgr = DbManager::new(&db)?;
-                let auth_mgr = AuthManager::new(db_mgr)?;
+                let auth_mgr = AuthManager::new(db_mgr);
 
                 match auth_mgr.list_keys() {
                     Ok(keys) => {

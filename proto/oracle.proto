@@ -41,6 +41,9 @@ message PriceTick {
   string symbol = 1;
   double price = 2;
   int64 timestamp = 3;
+  // StreamPrices only: the server fell behind for this subscriber and dropped
+  // events, so updates may be missing between the previous tick and this one.
+  bool gap = 4;
 }
 
 enum CandleInterval {
