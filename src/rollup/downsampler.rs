@@ -9,20 +9,21 @@ pub fn start_downsampler(db: DbManager) {
         // Runs every 5 minutes
         let mut ticker = interval(Duration::from_secs(300));
         // First pass rebuilds everything retained (fills gaps from downtime);
-        // later passes only revisit recent buckets.
-        let mut incremental = false;
+        // later passes only revisit buckets since shortly before the last success.
+        let mut last_pass = None;
 
         loop {
             ticker.tick().await;
             info!("[Rollup] Running time-series downsampling (1m -> 1h -> 1d) & pruning...");
 
+            let now = crate::feed::now_ms();
             let res = db.with_conn(|conn| {
-                crate::db::queries::run_downsampling_rollups_at(conn, crate::feed::now_ms(), incremental)
+                crate::db::queries::run_downsampling_rollups_at(conn, now, last_pass)
             });
 
             match res {
                 Ok(_) => {
-                    incremental = true;
+                    last_pass = Some(now);
                     info!("[Rollup] Downsampling and cascade pruning completed successfully.")
                 }
                 Err(e) => error!("[Rollup] Downsampling failed: {}", e),
