@@ -1,5 +1,6 @@
 use serde::Deserialize;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 // Bounds
@@ -15,26 +16,26 @@ pub const MAX_ACTIVE_KEYS: usize = 100;
 
 const DEFAULT_TOML: &str = include_str!("config.default.toml");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     BinanceWs,
     Binance,
     Hyperliquid,
     Jupiter,
     Yahoo,
-    Push,
     Uniswap,
+    /// A `[sources.<name>]` entry with `type = "push"`: prices arrive over HTTP.
+    Push(&'static str),
 }
 
 impl Source {
-    pub const ALL: [Source; 7] = [
+    /// The compiled-in, pulled sources. Push sources come from config.
+    pub const BUILTIN: [Source; 6] = [
         Source::BinanceWs,
         Source::Binance,
         Source::Hyperliquid,
         Source::Jupiter,
         Source::Yahoo,
-        Source::Push,
         Source::Uniswap,
     ];
 
@@ -45,10 +46,90 @@ impl Source {
             Source::Hyperliquid => "hyperliquid",
             Source::Jupiter => "jupiter",
             Source::Yahoo => "yahoo",
-            Source::Push => "push",
             Source::Uniswap => "uniswap",
+            Source::Push(name) => name,
         }
     }
+
+    pub fn builtin(name: &str) -> Option<Source> {
+        Self::BUILTIN.into_iter().find(|s| s.label() == name)
+    }
+}
+
+impl<'de> Deserialize<'de> for Source {
+    /// Any name that isn't built in is taken as a push source; `Config::validate`
+    /// rejects it unless `[sources.<name>]` declares it.
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(de)?;
+        Ok(Source::builtin(&name).unwrap_or_else(|| Source::Push(intern(&name))))
+    }
+}
+
+/// Gives a source name a `'static` lifetime so `Source` stays `Copy`. Names come
+/// from the config file only, so the set is small and each is leaked once.
+fn intern(name: &str) -> &'static str {
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES.lock().unwrap();
+    if let Some(known) = names.get(name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(leaked);
+    leaked
+}
+
+/// Names allowed for `[sources.<name>]` (they are also stored on API keys).
+pub fn is_valid_source_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    Push,
+}
+
+/// One `[sources.<name>]` table.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceDef {
+    #[serde(rename = "type")]
+    pub kind: SourceKind,
+    /// Expected update cadence ("500ms", "10s", "1m", "1h", "1d"). Drives
+    /// staleness and fallback the way a poll interval does.
+    #[serde(deserialize_with = "deserialize_cadence")]
+    pub every: Duration,
+}
+
+const MAX_CADENCE: Duration = Duration::from_secs(30 * 86_400);
+
+fn deserialize_cadence<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(de)?;
+    parse_cadence(&text).map_err(serde::de::Error::custom)
+}
+
+fn parse_cadence(text: &str) -> Result<Duration, String> {
+    let invalid = || format!("invalid duration '{}' (use e.g. \"500ms\", \"10s\", \"1m\")", text);
+    let split = text.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+    let (number, unit) = text.split_at(split);
+    let unit_ms: u64 = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(invalid()),
+    };
+    let every = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit_ms))
+        .map(Duration::from_millis)
+        .ok_or_else(invalid)?;
+    if every.is_zero() || every > MAX_CADENCE {
+        return Err(format!("duration '{}' must be between 1ms and 30d", text));
+    }
+    Ok(every)
 }
 
 /// Uniswap V3 TWAP look-back window (the `secondsAgo` passed to `observe()`).
@@ -187,6 +268,9 @@ pub struct Config {
     pub poll_secs: PollSecs,
     pub retention: Retention,
     pub feeds: Feeds,
+    /// Sources declared in config. Only `type = "push"` exists today.
+    #[serde(default)]
+    pub sources: BTreeMap<String, SourceDef>,
     pub assets: Vec<Asset>,
 }
 
@@ -225,6 +309,15 @@ impl Config {
             return Err("retention values must be >= 1".into());
         }
 
+        for name in self.sources.keys() {
+            if !is_valid_source_name(name) {
+                return Err(format!("source name '{}' may only contain letters, digits, '-' and '_'", name));
+            }
+            if Source::builtin(name).is_some() {
+                return Err(format!("source name '{}' is reserved for a built-in source", name));
+            }
+        }
+
         let mut seen = std::collections::HashSet::new();
         for a in &mut self.assets {
             a.symbol = a.symbol.trim().to_uppercase();
@@ -233,6 +326,13 @@ impl Config {
             }
             if !seen.insert(a.symbol.clone()) {
                 return Err(format!("duplicate asset symbol '{}'", a.symbol));
+            }
+            for source in std::iter::once(a.source).chain(a.fallback.iter().map(|f| f.source)) {
+                if let Source::Push(name) = source {
+                    if !self.sources.contains_key(name) {
+                        return Err(format!("asset '{}': unknown source '{}'", a.symbol, name));
+                    }
+                }
             }
             // Binance reports pairs uppercase; other sources' ids are case-sensitive.
             if matches!(a.source, Source::Binance | Source::BinanceWs) {
@@ -317,14 +417,22 @@ impl Config {
 
     pub fn poll_interval(&self, source: Source) -> Duration {
         Duration::from_secs(match source {
+            Source::Push(name) => return self.sources[name].every,
             Source::BinanceWs => 1,
             Source::Binance => self.poll_secs.binance,
             Source::Hyperliquid => self.poll_secs.hyperliquid,
             Source::Jupiter => self.poll_secs.jupiter,
             Source::Yahoo => self.poll_secs.yahoo,
-            Source::Push => 1, // Push sources don't poll, but return 1s for resolution calculation
             Source::Uniswap => self.poll_secs.uniswap,
         })
+    }
+
+    /// The push source called `name`, if config declares one.
+    pub fn push_source(&self, name: &str) -> Option<Source> {
+        self.sources
+            .get_key_value(name)
+            .filter(|(_, def)| def.kind == SourceKind::Push)
+            .map(|(name, _)| Source::Push(intern(name)))
     }
 
     /// Every id a source must fetch, as primary or fallback.
@@ -400,29 +508,34 @@ pub fn get() -> &'static Config {
 #[cfg(test)]
 fn install_test_config() {
     // The whole test binary shares one global config (OnceLock), and `init`
-    // panics if called twice. Give tests a push-fed asset on top of the
+    // panics if called twice. Give tests push-fed assets on top of the
     // built-in defaults so POST /api/v1/ticks can be exercised end to end.
     // First caller wins; every test sees the same config either way.
     let mut cfg = Config::parse("").expect("built-in config is valid");
-    cfg.assets.push(Asset {
-        symbol: "FUND-A/NAV".to_string(),
-        source: Source::Push,
-        id: "fund-a".to_string(),
-        fallback: None,
+    for (name, secs) in [("nav", 60), ("nav-backup", 60)] {
+        cfg.sources.insert(
+            name.to_string(),
+            SourceDef { kind: SourceKind::Push, every: Duration::from_secs(secs) },
+        );
+    }
+    let asset = |symbol: &str, id: &str, fallback_id: Option<&str>| Asset {
+        symbol: symbol.to_string(),
+        source: Source::Push(intern("nav")),
+        id: id.to_string(),
+        fallback: fallback_id.map(|id| Fallback {
+            source: Source::Push(intern("nav-backup")),
+            id: id.to_string(),
+            twap: None,
+        }),
         twap: None,
-    });
+    };
+    cfg.assets.push(asset("FUND-A/NAV", "fund-a", None));
+    cfg.assets.push(asset("FUND-B/NAV", "fund-b", Some("fund-b-alt")));
     let _ = CONFIG.set(cfg);
 }
 
 pub fn is_supported_symbol(symbol: &str) -> bool {
     get().asset(symbol).is_some()
-}
-
-/// True when the symbol is configured **and** fed by a push source.
-/// Write-scoped keys may only push to push-fed assets; a pushed tick must
-/// never overwrite a price from a polled source (binance and the others).
-pub fn is_push_symbol(symbol: &str) -> bool {
-    get().asset(symbol).is_some_and(|a| a.source == Source::Push)
 }
 
 pub fn supported_symbols() -> String {
@@ -518,16 +631,73 @@ mod tests {
             "[[assets]]\nsymbol='A'\nsource='binance'\nid='X'\n[[assets]]\nsymbol='a'\nsource='yahoo'\nid='Y'"
         )
         .is_err()); // duplicate after normalization
-        assert!(Config::parse("[[assets]]\nsymbol='A'\nsource='kraken'\nid='X'").is_err());
+        assert!(Config::parse("[[assets]]\nsymbol='A'\nsource='kraken'\nid='X'")
+            .unwrap_err()
+            .contains("unknown source 'kraken'"));
+    }
+
+    const PUSH_TOML: &str = r#"
+        [sources.my-service]
+        type  = "push"
+        every = "60s"
+
+        [[assets]]
+        symbol = "FUND-A/NAV"
+        source = "my-service"
+        id     = "fund-a"
+
+        [[assets]]
+        symbol = "SOL/USD"
+        source = "binance-ws"
+        id     = "solusdt"
+        fallback = { source = "my-service", id = "sol" }
+    "#;
+
+    #[test]
+    fn test_push_sources_load_from_toml() {
+        let cfg = Config::parse(PUSH_TOML).unwrap();
+        let push = cfg.push_source("my-service").unwrap();
+        assert_eq!(push.label(), "my-service");
+        assert_eq!(cfg.asset("FUND-A/NAV").unwrap().source, push);
+        assert_eq!(cfg.poll_interval(push), Duration::from_secs(60));
+        assert_eq!(cfg.ids_for(push), vec!["fund-a", "sol"]);
+        assert!(cfg.push_source("binance").is_none());
+        assert!(cfg.push_source("nope").is_none());
+    }
+
+    #[test]
+    fn test_invalid_push_sources_rejected() {
+        let source = |name: &str, body: &str| Config::parse(&format!("[sources.{}]\n{}", name, body));
+        assert!(source("x", "type='push'\nevery='60s'").is_ok());
+        assert!(source("x", "type='push'").is_err()); // every is required
+        assert!(source("x", "type='rest'\nevery='60s'").is_err());
+        assert!(source("x", "type='push'\nevery='60s'\nurl='u'").is_err());
+        assert!(source("binance", "type='push'\nevery='60s'").unwrap_err().contains("reserved"));
+        assert!(source("\"a,b\"", "type='push'\nevery='60s'").unwrap_err().contains("only contain"));
+    }
+
+    #[test]
+    fn test_cadence_parsing() {
+        for (text, ms) in [("500ms", 500), ("10s", 10_000), ("1m", 60_000), ("2h", 7_200_000), ("1d", 86_400_000)] {
+            assert_eq!(parse_cadence(text).unwrap(), Duration::from_millis(ms), "{}", text);
+        }
+        for bad in ["", "10", "s", "0s", "1.5s", "-1s", "10 s", "31d", "99999999999999999999s"] {
+            assert!(parse_cadence(bad).is_err(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn test_push_cadence_drives_staleness() {
+        // The test config's `nav` source has every = 60s
+        assert_eq!(base_resolution_ms("FUND-A/NAV"), 60_000);
+        assert_eq!(fallback_after_ms("FUND-A/NAV"), 120_000);
     }
 
     #[test]
     fn test_default_assets_and_sources() {
         let cfg = get();
-        // 11 built-in assets + the push-fed FUND-A/NAV added for tests
-        assert_eq!(cfg.assets.len(), 12);
-        assert!(is_push_symbol("FUND-A/NAV"));
-        assert!(!is_push_symbol("SOL/USD")); // polled asset: never pushable
+        // 11 built-in assets + the two push-fed ones added for tests
+        assert_eq!(cfg.assets.len(), 13);
         assert_eq!(cfg.ids_for(Source::BinanceWs), vec!["SOLUSDT"]);
         assert_eq!(cfg.ids_for(Source::Binance), vec!["BTCUSDT", "ETHUSDT", "ZECUSDT", "PAXGUSDT", "HYPEUSDT"]);
         assert_eq!(cfg.ids_for(Source::Hyperliquid), vec!["SOL", "BTC", "ETH", "ZEC", "HYPE"]);
@@ -538,7 +708,7 @@ mod tests {
         assert_eq!(cfg.poll_secs.uniswap, 60);
         assert_eq!(cfg.feeds.uniswap.twap, TwapWindow::Warm);
         assert_eq!(cfg.poll_interval(Source::Uniswap), Duration::from_secs(60));
-        assert!(Source::ALL.contains(&Source::Uniswap));
+        assert!(Source::BUILTIN.contains(&Source::Uniswap));
         assert_eq!(Source::Uniswap.label(), "uniswap");
     }
 
