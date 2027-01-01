@@ -6,13 +6,14 @@ pub mod yahoo;
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tracing::{info, warn};
 
 use crate::config::{self, Source};
-use crate::db::writer::TickWriter;
+use crate::db::writer::{FlushError, TickWriter, FLUSH_TIMEOUT};
 use crate::db::DbManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,7 @@ pub struct FeedCoordinator {
     pub broadcast_tx: broadcast::Sender<PriceTickEvent>,
     pub db: DbManager,
     writer: TickWriter,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl FeedCoordinator {
@@ -47,13 +49,25 @@ impl FeedCoordinator {
             l1_cache: Arc::new(DashMap::new()),
             broadcast_tx,
             writer: TickWriter::start(db.clone()),
+            tasks: Default::default(),
             db,
         }
     }
 
-    /// Commits every queued tick to SQLite. Call before shutting down.
-    pub async fn flush(&self) {
-        self.writer.flush().await;
+    /// Commits every queued tick to SQLite. Call [`Self::stop`] first on shutdown.
+    pub async fn flush(&self) -> Result<(), FlushError> {
+        self.writer.flush(FLUSH_TIMEOUT).await
+    }
+
+    /// Stops every feed task and waits for it, so no tick arrives after this.
+    pub async fn stop(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 
     pub fn record_tick(&self, symbol: &str, price: f64, timestamp: i64, source: &str) {
@@ -151,10 +165,11 @@ impl FeedCoordinator {
             let every = cfg.poll_interval(source);
             info!("[{}] {} ids, every {:?}", source.label(), ids.len(), every);
             let coord = self.clone();
-            match source {
+            let task = match source {
                 Source::BinanceWs => tokio::spawn(binance::start_ws(coord, ids)),
                 _ => tokio::spawn(poll(coord, source, every)),
             };
+            self.tasks.lock().unwrap().push(task);
         }
     }
 }
@@ -466,7 +481,7 @@ mod tests {
         assert!((cached.price - EXPECTED_PRICE).abs() < 0.01);
 
         // record_tick persists in batches; flush commits the open one
-        feed.flush().await;
+        feed.flush().await.unwrap();
         let stored = feed.db.with_conn(|c| crate::db::queries::get_latest_tick(c, "WETH/USDT")).unwrap();
         let tick = stored.expect("tick persisted");
         assert_eq!(tick.t, now);

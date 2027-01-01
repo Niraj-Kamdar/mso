@@ -215,8 +215,8 @@ A client that falls more than 1,024 ticks behind skips ahead to the newest ones 
 
 Ticks are written to SQLite in batches: one transaction per second, or per 1,000 ticks if that comes first. Reads and rollups run on a blocking-thread pool, so a slow query never stalls the feeds or other requests.
 
-- **Clean stop** (Ctrl-C, or SIGTERM from `docker stop` / `systemctl stop`): queued ticks are flushed before exit. Nothing is lost.
-- **Hard crash** (SIGKILL, OOM kill, panic): the batch still in memory is lost, at most about 1 second of ticks. Committed data is safe.
+- **Clean stop** (Ctrl-C, or SIGTERM from `docker stop` / `systemctl stop`): new connections are refused, open requests and streams get 3 s to finish, the feeds stop, and queued ticks are flushed (waiting at most 6 s). If any tick could not be saved, the process logs it and exits with an error.
+- **Hard crash** (SIGKILL, OOM kill, panic): the batch still in memory is lost, at most about 1 second of ticks. Committed data is safe. If SQLite stalls, the queue is capped at 10,000 ticks; newer ones are dropped from history (live prices and streams are unaffected) and counted in the log.
 - **Power loss**: SQLite runs in WAL mode with `synchronous = NORMAL`, so the last few commits can roll back, but the database is never corrupted.
 
 Lost ticks are not re-fetched. The 1-minute candle for that second is built from the ticks that did arrive.

@@ -8,7 +8,7 @@ mod server;
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
-use tracing::{info, warn, Level};
+use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use auth::AuthManager;
@@ -156,6 +156,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 info!("{} API keys registered (checked against SQLite on every request).", existing_keys.len());
             }
 
+            // Parsed before anything starts, so a bad address fails with nothing queued
+            let http_sock: SocketAddr = http_addr.parse()?;
+            let grpc_sock: SocketAddr = grpc_addr.parse()?;
+
             let feed_coord = FeedCoordinator::new(db_mgr.clone());
 
             // Start Ingestion Feeds
@@ -164,17 +168,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Start Continuous Downsampling Worker
             start_downsampler(db_mgr);
 
-            let http_sock: SocketAddr = http_addr.parse()?;
-            let grpc_sock: SocketAddr = grpc_addr.parse()?;
+            let feeds = feed_coord.clone();
+            let served = run_servers(feed_coord, auth_mgr, http_sock, grpc_sock, async {
+                info!("{} received, shutting down", shutdown_signal().await);
+            })
+            .await;
 
-            let flusher = feed_coord.clone();
-            tokio::select! {
-                res = run_servers(feed_coord, auth_mgr, http_sock, grpc_sock) => res?,
-                sig = shutdown_signal() => info!("{} received, shutting down", sig),
+            // Whatever ended the servers: stop the feeds, then commit what is queued.
+            feeds.stop().await;
+            let flushed = feeds.flush().await;
+            match &flushed {
+                Ok(()) => info!("Pending ticks flushed to SQLite. Bye."),
+                Err(e) => error!("Shutdown flush failed: {}", e),
             }
-            // Commit ticks still queued in memory before the process exits.
-            flusher.flush().await;
-            info!("Pending ticks flushed to SQLite. Bye.");
+            served?;
+            flushed?;
         }
 
         Commands::Key { action } => match action {
