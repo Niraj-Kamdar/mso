@@ -70,7 +70,9 @@ impl OracleService for GrpcOracleService {
 
         // 1. Check L1 In-Memory Cache
         if let Some(entry) = self.feed.l1_cache.get(&symbol) {
-            if crate::config::age_ms(now, entry.cached_at) <= effective_ttl {
+            if !crate::config::is_future(now, entry.timestamp)
+                && crate::config::age_ms(now, entry.cached_at) <= effective_ttl
+            {
                 return Ok(Response::new(PriceResponse {
                     symbol: entry.symbol.clone(),
                     price: entry.price,

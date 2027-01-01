@@ -129,7 +129,9 @@ async fn get_price_handler(
 
     // 1. Check L1 in-memory hot cache
     if let Some(entry) = state.feed.l1_cache.get(&symbol) {
-        if crate::config::age_ms(now, entry.cached_at) <= effective_ttl {
+        if !crate::config::is_future(now, entry.timestamp)
+            && crate::config::age_ms(now, entry.cached_at) <= effective_ttl
+        {
             return Json(serde_json::json!({
                 "symbol": entry.symbol,
                 "price": entry.price,
