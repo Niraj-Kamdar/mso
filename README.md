@@ -189,7 +189,7 @@ All requests must provide an active API key via `x-api-key: <KEY>` header, `Auth
 | `/health` | GET | None (Public) | Node uptime and service health check |
 | `/api/v1/price` | GET | `symbol`, `max_age_ms` | Latest price tick with cache indicator |
 | `/api/v1/ticks` | GET | `symbol`, `limit` (1..300) | Recent chronological ticks for charts & sparklines |
-| `/api/v1/candles` | GET | `symbol`, `interval` (`1s`,`1m`,`1h`,`1d`), `limit` | Historical OHLC + TWAP candle bars |
+| `/api/v1/candles` | GET | `symbol`, `interval` (`1s`,`1m`,`1h`,`1d`), `limit` | Historical OHLC + TWAP candle bars (`1s` returns raw ticks as one-tick bars) |
 | `/api/v1/stats` | GET | `symbol`, `window_ms` (10s..24h) | Windowed High/Low, TWAP, and return percentage |
 | `/` or `/docs` | GET | None (Public) | Interactive Scalar API Reference & Docs |
 | `/openapi.json` | GET | None (Public) | OpenAPI 3.1.0 JSON Specification |
