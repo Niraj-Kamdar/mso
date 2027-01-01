@@ -23,7 +23,7 @@ Self-hosted, multi-asset price oracle for your own apps: one service polls the p
   - Storage: about 32 MB at full retention for 14 assets (one at 1 s ticks, 13 at 60 s), measured by `cargo test --release rollup_bench -- --ignored --nocapture`. It scales with the number of assets; the permanent daily archive adds only tens of KB per asset per year.
 - **In-Memory Hot Caching & Smart TTL**:
   - The latest price per asset is served from memory, falling back to SQLite when the cached entry is older than the allowed age.
-  - Client `max_age_ms` is raised to at least the asset's feed interval (1 s for the fast tier, 60 s for standard); there is no upper bound. A SQLite fallback answer is marked `is_stale` when it is older than twice that age.
+  - Client `max_age_ms` is raised to at least the configured interval of the asset's primary source (by default 1 s for the fast tier, 60 s for standard); there is no upper bound. A SQLite fallback answer is marked `is_stale` when it is older than twice that effective age, or its timestamp is more than 30 s in the future.
 - **API Key Quota Management**:
   - Scoped time-to-live API keys, stored as SHA-256 hashes and checked on every request (revocation is immediate).
   - Hard cap of 100 active keys to eliminate resource exhaustion.

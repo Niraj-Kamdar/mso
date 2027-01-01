@@ -485,7 +485,7 @@ async fn openapi_handler() -> impl IntoResponse {
                             "in": "query",
                             "required": false,
                             "schema": { "type": "integer", "format": "int64" },
-                            "description": "Requested max cache age in milliseconds (raised to at least the feed interval: 1,000ms for SOL, 60,000ms for standard; no upper bound)"
+                            "description": "Requested max cache age in milliseconds, raised to at least the configured interval of the asset's primary source (by default 1,000ms for SOL, 60,000ms for standard); no upper bound. A SQLite fallback is marked is_stale when older than twice this effective age, or timestamped more than 30s in the future."
                         },
                         {
                             "name": "key",
