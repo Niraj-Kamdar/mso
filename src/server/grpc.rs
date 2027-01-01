@@ -121,6 +121,7 @@ impl OracleService for GrpcOracleService {
         let mut rx = self.feed.broadcast_tx.subscribe();
 
         let stream = async_stream::try_stream! {
+            let mut gap = false;
             loop {
                 match rx.recv().await {
                     Ok(event) if event.symbol == target_symbol => {
@@ -128,13 +129,15 @@ impl OracleService for GrpcOracleService {
                             symbol: event.symbol,
                             price: event.price,
                             timestamp: event.timestamp,
+                            gap: std::mem::take(&mut gap),
                         };
                     }
                     Ok(_) => {}
                     // A slow subscriber fell more than the channel capacity behind:
                     // skip to the newest ticks instead of silently ending its stream.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("[grpc] stream for {} lagged, skipped {} ticks", target_symbol, n);
+                        tracing::warn!("[grpc] stream for {} lagged, skipped {} events", target_symbol, n);
+                        gap = true;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -244,6 +247,7 @@ impl OracleService for GrpcOracleService {
                 symbol: r.symbol,
                 price: r.price,
                 timestamp: r.t,
+                gap: false,
             })
             .collect();
 
@@ -286,6 +290,9 @@ mod tests {
             .expect("stream ended after lagging")
             .unwrap();
         assert!(first.price >= 976.0, "resumes at the retained tail, got {}", first.price);
+        assert!(first.gap, "the client is told ticks were dropped");
+        let second = stream.next().await.unwrap().unwrap();
+        assert!(!second.gap, "only the first tick after the loss is marked");
     }
 
     #[tokio::test]
