@@ -137,7 +137,9 @@ async fn get_price_handler(
 
     // 1. Check L1 in-memory hot cache
     if let Some(entry) = state.feed.l1_cache.get(&symbol) {
-        if crate::config::age_ms(now, entry.cached_at) <= effective_ttl {
+        if !crate::config::is_future(now, entry.timestamp)
+            && crate::config::age_ms(now, entry.cached_at) <= effective_ttl
+        {
             return Json(serde_json::json!({
                 "symbol": entry.symbol,
                 "price": entry.price,
@@ -567,7 +569,7 @@ async fn openapi_handler() -> impl IntoResponse {
                 "get": {
                     "tags": ["Market Data"],
                     "summary": "Get historical OHLC & TWAP candles",
-                    "description": "Retrieve historical candle bars aggregated by the continuous time-series rollup worker.",
+                    "description": "Retrieve historical OHLC + TWAP candle bars. `1s` returns the raw stored ticks as one-tick bars; `1m`, `1h` and `1d` are aggregated by the rollup worker.",
                     "security": [
                         { "ApiKeyHeader": [] },
                         { "BearerAuth": [] },
@@ -673,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn test_rest_endpoints() {
         let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db.clone()).unwrap();
+        let auth = AuthManager::new(db.clone());
         let feed = FeedCoordinator::new(db.clone());
 
         // Create an API key

@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::clock::now_ms;
 use crate::config::MAX_ACTIVE_KEYS;
 use crate::db::queries::{self, ApiKeyRecord};
 use crate::db::DbManager;
@@ -42,8 +43,8 @@ pub struct AuthManager {
 }
 
 impl AuthManager {
-    pub fn new(db: DbManager) -> Result<Self, AuthError> {
-        Ok(Self { db })
+    pub fn new(db: DbManager) -> Self {
+        Self { db }
     }
 
     pub async fn authenticate(&self, raw_key: &str) -> Result<ApiKeyMetadata, AuthError> {
@@ -54,11 +55,11 @@ impl AuthManager {
         let hash = hash_key(raw_key);
         let rec = self
             .db
-            .call(move |conn| queries::get_key_by_hash(conn, &hash))
+            .call_auth(move |conn| queries::get_key_by_hash(conn, &hash))
             .await
             .map_err(|e| AuthError::DatabaseError(e.to_string()))?
             .ok_or(AuthError::InvalidKey)?;
-        check_key(rec, crate::feed::now_ms())
+        check_key(rec, now_ms())
     }
 
     pub fn create_key(
@@ -79,10 +80,7 @@ impl AuthManager {
         let raw_secret = format!("pnl_live_{}", Uuid::new_v4().simple());
         let key_hash = hash_key(&raw_secret);
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now = now_ms();
 
         let expires_at = ttl_ms.map(|ttl| now + ttl);
 
@@ -115,7 +113,7 @@ fn check_key(rec: ApiKeyRecord, now: i64) -> Result<ApiKeyMetadata, AuthError> {
     if rec.is_revoked {
         return Err(AuthError::RevokedKey);
     }
-    if rec.expires_at.is_some_and(|exp| now > exp) {
+    if rec.expires_at.is_some_and(|exp| now >= exp) {
         return Err(AuthError::ExpiredKey);
     }
     Ok(ApiKeyMetadata {
@@ -139,7 +137,7 @@ mod tests {
     #[tokio::test]
     async fn test_auth_workflow() {
         let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db).unwrap();
+        let auth = AuthManager::new(db);
 
         // 1. Create key
         let (id, secret) = auth.create_key("test-app", Some(60_000)).unwrap();
@@ -165,7 +163,7 @@ mod tests {
     #[test]
     fn test_quota_limit() {
         let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db).unwrap();
+        let auth = AuthManager::new(db);
 
         for i in 0..MAX_ACTIVE_KEYS {
             let res = auth.create_key(&format!("app_{}", i), None);
@@ -189,8 +187,8 @@ mod tests {
     #[tokio::test]
     async fn test_cli_changes_apply_to_running_server_immediately() {
         let path = temp_db_path();
-        let server = AuthManager::new(DbManager::new(&path).unwrap()).unwrap();
-        let cli = AuthManager::new(DbManager::new(&path).unwrap()).unwrap();
+        let server = AuthManager::new(DbManager::new(&path).unwrap());
+        let cli = AuthManager::new(DbManager::new(&path).unwrap());
 
         let (id, secret) = cli.create_key("new-app", None).unwrap();
         assert!(server.authenticate(&secret).await.is_ok(), "new key works without restart");
@@ -205,10 +203,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_key_is_expired_at_its_expiry_instant() {
+        let rec = || ApiKeyRecord {
+            id: "k".into(),
+            app_name: "a".into(),
+            key_hash: "h".into(),
+            created_at: 0,
+            expires_at: Some(1_000),
+            is_revoked: false,
+        };
+        assert!(check_key(rec(), 999).is_ok());
+        assert!(matches!(check_key(rec(), 1_000), Err(AuthError::ExpiredKey)));
+    }
+
     #[tokio::test]
     async fn test_expired_key_rejected() {
         let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db).unwrap();
+        let auth = AuthManager::new(db);
         let (_, secret) = auth.create_key("short", Some(-1)).unwrap();
         assert!(matches!(auth.authenticate(&secret).await, Err(AuthError::ExpiredKey)));
     }

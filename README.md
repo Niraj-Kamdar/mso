@@ -184,7 +184,9 @@ docker exec -it metasquare-oracle mso key create --app pnl-backend --ttl-days 30
 
 All requests must provide an active API key via `x-api-key: <KEY>` header, `Authorization: Bearer <KEY>`, or `?key=<KEY>` query parameter.
 
-Keys are checked against SQLite on every request, so `mso key create` and `mso key revoke` take effect immediately on a running server, with no restart. If the key lookup itself fails, the request is refused (`503` / gRPC `UNAVAILABLE`).
+Keys are checked against SQLite on every request, so `mso key create` and `mso key revoke` take effect immediately on a running server, with no restart. The `key` subcommands use the same database as the server: `--db`, else `MSO_DB_PATH`, else `oracle.db`.
+
+When upgrading from a release that cached keys at startup, stop or restart every old instance: until then, an old instance keeps accepting a key revoked on a new one. If the key lookup itself fails, the request is refused (`503` / gRPC `UNAVAILABLE`).
 
 | Endpoint | Method | Parameters | Description |
 |---|---|---|---|
@@ -205,7 +207,7 @@ Service `oracle.v1.OracleService` ([`proto/oracle.proto`](proto/oracle.proto)), 
 - **`0` or unset**: every tick, as soon as it is ingested (about one per second for the fast tier, one per poll for the rest).
 - **`N > 0`**: at most one tick per `N` ms. The first tick is sent at once; ticks that arrive within `N` ms of the last one sent are coalesced and only the newest is sent when the interval ends. Nothing is sent if no new tick arrived, so values are never repeated.
 
-A client that falls more than 1,024 ticks behind skips ahead to the newest ones instead of being disconnected. The stream re-checks its API key every second and ends with `UNAUTHENTICATED` once the key is revoked or expired.
+A client that falls more than 1,024 ticks behind skips ahead to the newest ones instead of being disconnected; the next tick it receives has `gap = true`. The stream re-checks its API key every second and ends with `UNAUTHENTICATED` once the key is revoked or expired.
 
 ---
 

@@ -412,15 +412,24 @@ pub fn fallback_after_ms(symbol: &str) -> u64 {
     std::cmp::max(2 * base_resolution_ms(symbol), 5_000)
 }
 
+/// How far ahead of the local clock a timestamp may be and still be believed.
+pub const MAX_FUTURE_SKEW_MS: i64 = 30_000;
+
+/// True for a timestamp too far ahead of the local clock to be clock skew.
+pub fn is_future(now: i64, t: i64) -> bool {
+    t.saturating_sub(now) > MAX_FUTURE_SKEW_MS
+}
+
 /// Age of a timestamp in ms. A timestamp slightly ahead of the local clock
 /// (exchange event time, clock skew) counts as age 0, not as ~584 million years.
 pub fn age_ms(now: i64, t: i64) -> u64 {
     now.saturating_sub(t).max(0) as u64
 }
 
-/// A stored price is stale once it is older than twice the effective TTL.
+/// A stored price is stale once it is older than twice the effective TTL, or if its
+/// timestamp is implausibly far in the future.
 pub fn is_stale(now: i64, t: i64, effective_ttl: u64) -> bool {
-    age_ms(now, t) > effective_ttl.saturating_mul(2)
+    is_future(now, t) || age_ms(now, t) > effective_ttl.saturating_mul(2)
 }
 
 pub fn clamp_effective_ttl(symbol: &str, requested_ttl_ms: Option<u64>) -> u64 {
@@ -450,6 +459,8 @@ mod tests {
         assert_eq!(age_ms(10_000, 10_050), 0, "future timestamp is fresh, not ancient");
         assert!(!is_stale(10_000, 10_050, 1_000));
         assert!(is_stale(10_000, 7_000, 1_000));
+        assert!(!is_stale(10_000, 10_000 + MAX_FUTURE_SKEW_MS, 1_000));
+        assert!(is_stale(10_000, 10_001 + MAX_FUTURE_SKEW_MS, u64::MAX), "far future is never fresh");
         assert!(!is_stale(10_000, 0, u64::MAX), "no overflow on huge TTL");
         assert_eq!(age_ms(i64::MAX, i64::MIN), i64::MAX as u64);
     }
