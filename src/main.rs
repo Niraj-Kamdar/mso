@@ -1,4 +1,5 @@
 mod auth;
+mod clock;
 mod config;
 mod db;
 mod feed;
@@ -66,7 +67,7 @@ enum KeyCommands {
         #[arg(long, help = "Time-to-live in days (omit for unlimited duration)")]
         ttl_days: Option<i64>,
 
-        #[arg(long, default_value = "oracle.db")]
+        #[arg(long, env = "MSO_DB_PATH", default_value = "oracle.db")]
         db: String,
     },
     /// Revoke an existing API key by its Key ID
@@ -74,12 +75,12 @@ enum KeyCommands {
         #[arg(long, help = "The Key ID to revoke (e.g. key_xxx)")]
         id: String,
 
-        #[arg(long, default_value = "oracle.db")]
+        #[arg(long, env = "MSO_DB_PATH", default_value = "oracle.db")]
         db: String,
     },
     /// List all registered API keys
     List {
-        #[arg(long, default_value = "oracle.db")]
+        #[arg(long, env = "MSO_DB_PATH", default_value = "oracle.db")]
         db: String,
     },
 }
@@ -137,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
 
             let db_mgr = DbManager::new(&db)?;
-            let auth_mgr = AuthManager::new(db_mgr.clone())?;
+            let auth_mgr = AuthManager::new(db_mgr.clone());
 
             // Check if any keys exist. If not, auto-generate initial bootstrap key
             let existing_keys = auth_mgr.list_keys()?;
@@ -179,7 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Commands::Key { action } => match action {
             KeyCommands::Create { app, ttl_days, db } => {
                 let db_mgr = DbManager::new(&db)?;
-                let auth_mgr = AuthManager::new(db_mgr)?;
+                let auth_mgr = AuthManager::new(db_mgr);
 
                 let ttl_ms = ttl_days.map(|d| d * 24 * 60 * 60 * 1000);
                 match auth_mgr.create_key(&app, ttl_ms) {
@@ -205,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             KeyCommands::Revoke { id, db } => {
                 let db_mgr = DbManager::new(&db)?;
-                let auth_mgr = AuthManager::new(db_mgr)?;
+                let auth_mgr = AuthManager::new(db_mgr);
 
                 match auth_mgr.revoke_key(&id) {
                     Ok(true) => {
@@ -222,7 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             KeyCommands::List { db } => {
                 let db_mgr = DbManager::new(&db)?;
-                let auth_mgr = AuthManager::new(db_mgr)?;
+                let auth_mgr = AuthManager::new(db_mgr);
 
                 match auth_mgr.list_keys() {
                     Ok(keys) => {
