@@ -21,7 +21,7 @@ use server::run_servers;
 #[command(
     name = "mso",
     version = "0.1.0",
-    about = "Metasquare Oracle (mso) - High-performance multi-tier oracle microservice"
+    about = "Metasquare Oracle (mso) - Self-hosted multi-source price oracle (not low-latency)"
 )]
 struct Cli {
     #[command(subcommand)]
