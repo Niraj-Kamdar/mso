@@ -262,24 +262,23 @@ pub fn run_downsampling_rollups_at(conn: &Connection, now: i64, incremental: boo
     tx.commit()
 }
 
-/// Aggregates `src` rows into `bucket_ms` candles in `dst`, for buckets that start at
-/// or after `retained_from` (rounded up) and end at or before `now` (rounded down).
+/// Aggregates `src` rows into `bucket_ms` candles in `dst`, for buckets that end at or
+/// before `now` (rounded down). Buckets starting at or after `retained_from` (rounded up)
+/// are rewritten. Older ones are only filled in where `dst` has no candle, so rows that
+/// expired before they were ever rolled up (downtime) still make it into a candle.
 /// Open/close come from the first/last source row via primary-key joins on
 /// (symbol, t), instead of a correlated subquery per bucket.
 fn rollup_level(conn: &Connection, src: &str, dst: &str, bucket_ms: i64, retained_from: i64, now: i64) -> Result<usize> {
     let from = retained_from.div_euclid(bucket_ms) * bucket_ms
         + if retained_from.rem_euclid(bucket_ms) == 0 { 0 } else { bucket_ms };
     let to = now.div_euclid(bucket_ms) * bucket_ms;
-    if from >= to {
-        return Ok(0);
-    }
     // Raw ticks carry one price; candle tables carry OHLC + twap + count.
     let (open, close, high, low, twap, count) = if src == "ticks" {
         ("o.price", "c.price", "MAX(price)", "MIN(price)", "AVG(price)", "COUNT(*)")
     } else {
         ("o.open", "c.close", "MAX(high)", "MIN(low)", "AVG(twap)", "SUM(tick_count)")
     };
-    let sql = format!(
+    let sql = |conflict: &str| format!(
         r#"
         WITH b AS (
             SELECT symbol, (t / {bucket}) * {bucket} AS bt, MIN(t) AS t0, MAX(t) AS t1,
@@ -288,22 +287,27 @@ fn rollup_level(conn: &Connection, src: &str, dst: &str, bucket_ms: i64, retaine
             WHERE t >= ?1 AND t < ?2
             GROUP BY symbol, bt
         )
-        INSERT OR REPLACE INTO {dst} (symbol, t, open, high, low, close, twap, tick_count)
+        INSERT OR {conflict} INTO {dst} (symbol, t, open, high, low, close, twap, tick_count)
         SELECT b.symbol, b.bt, {open}, b.hi, b.lo, {close}, b.tw, b.n
         FROM b
         JOIN {src} o ON o.symbol = b.symbol AND o.t = b.t0
         JOIN {src} c ON c.symbol = b.symbol AND c.t = b.t1
         "#,
         bucket = bucket_ms, src = src, dst = dst, open = open, close = close,
-        high = high, low = low, twap = twap, count = count,
+        high = high, low = low, twap = twap, count = count, conflict = conflict,
     );
-    conn.execute(&sql, params![from, to])
+    let mut written = conn.execute(&sql("IGNORE"), params![i64::MIN, from.min(to)])?;
+    if from < to {
+        written += conn.execute(&sql("REPLACE"), params![from, to])?;
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::schema::init_schema;
+    use rusqlite::OptionalExtension;
 
     #[test]
     fn test_tick_and_stats_queries() {
@@ -344,17 +348,32 @@ mod tests {
         assert!((stats.return_pct - 6.6666).abs() < 0.01);
     }
 
-    fn now_ms() -> i64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
-    }
+    /// Fixed clock shared by test data and rollup, so no test depends on when it runs.
+    const NOW: i64 = 1_790_000_030_000;
 
-    fn candle_at(conn: &Connection, table: &str, symbol: &str, t: i64) -> Option<(f64, f64, i32)> {
+    fn candle_at(conn: &Connection, table: &str, symbol: &str, t: i64) -> Result<Option<(f64, f64, i32)>> {
         conn.query_row(
             &format!("SELECT open, close, tick_count FROM {} WHERE symbol = ?1 AND t = ?2", table),
             params![symbol, t],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .ok()
+        .optional()
+    }
+
+    /// Rows that aged out before any pass saw them still get a candle, at every level.
+    #[test]
+    fn test_rollup_fills_candles_for_rows_that_expired_unrolled() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let ret = &crate::config::get().retention;
+        // Older than both the tick and the 1m retention: the server was down that long
+        let old = ((NOW - ret.candles_1m_ms()) / 3_600_000 - 2) * 3_600_000;
+        insert_tick(&conn, "BTC/USD", old, 10.0, "test").unwrap();
+        insert_tick(&conn, "BTC/USD", old + 1_000, 11.0, "test").unwrap();
+        run_downsampling_rollups_at(&conn, NOW).unwrap();
+        assert_eq!(candle_at(&conn, "candles_1h", "BTC/USD", old).unwrap(), Some((10.0, 11.0, 2)));
+        let left: i32 = conn.query_row("SELECT COUNT(*) FROM ticks", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     /// A finished candle must not be rewritten from a partly pruned source bucket.
@@ -365,14 +384,14 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
         let ret = crate::config::get().retention.ticks_ms();
-        let now = now_ms();
+        let now = NOW;
         // A minute that will straddle the retention line ~2 minutes from "now"
         let edge_minute = ((now - ret) / 60_000 + 1) * 60_000;
         for (i, p) in [(0, 10.0), (20_000, 11.0), (40_000, 12.0), (59_000, 13.0)] {
             insert_tick(&conn, "BTC/USD", edge_minute + i, p, "test").unwrap();
         }
-        run_downsampling_rollups(&conn).unwrap();
-        assert_eq!(candle_at(&conn, "candles_1m", "BTC/USD", edge_minute), Some((10.0, 13.0, 4)));
+        run_downsampling_rollups_at(&conn, NOW).unwrap();
+        assert_eq!(candle_at(&conn, "candles_1m", "BTC/USD", edge_minute).unwrap(), Some((10.0, 13.0, 4)));
 
         // Time passes: the retention line moves into the middle of that minute
         let later = edge_minute + 30_000 + ret;
@@ -382,7 +401,7 @@ mod tests {
         // A full pass (as on restart) must not rebuild it from the surviving half
         run_downsampling_rollups_at(&conn, later, false).unwrap();
         assert_eq!(
-            candle_at(&conn, "candles_1m", "BTC/USD", edge_minute),
+            candle_at(&conn, "candles_1m", "BTC/USD", edge_minute).unwrap(),
             Some((10.0, 13.0, 4)),
             "finished 1m candle was overwritten from a partly pruned minute"
         );
@@ -393,7 +412,7 @@ mod tests {
     fn test_daily_archive_survives_hourly_pruning() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        let now = now_ms();
+        let now = NOW;
         let day = (now / 86_400_000 - 3) * 86_400_000;
         let ret = crate::config::get().retention.candles_1h_ms();
         for h in 0..24 {
@@ -403,8 +422,8 @@ mod tests {
             )
             .unwrap();
         }
-        run_downsampling_rollups(&conn).unwrap();
-        assert_eq!(candle_at(&conn, "candles_1d", "BTC/USD", day), Some((100.0, 123.0, 1440)));
+        run_downsampling_rollups_at(&conn, NOW).unwrap();
+        assert_eq!(candle_at(&conn, "candles_1d", "BTC/USD", day).unwrap(), Some((100.0, 123.0, 1440)));
 
         // Months later, the first 12 hours of that day age out of candles_1h
         let later = day + 12 * 3_600_000 + ret;
@@ -413,7 +432,7 @@ mod tests {
         assert_eq!(left, 12, "the first half of the day was pruned");
         run_downsampling_rollups_at(&conn, later, false).unwrap();
         assert_eq!(
-            candle_at(&conn, "candles_1d", "BTC/USD", day),
+            candle_at(&conn, "candles_1d", "BTC/USD", day).unwrap(),
             Some((100.0, 123.0, 1440)),
             "permanent 1d candle was truncated after hourly pruning"
         );
@@ -424,11 +443,11 @@ mod tests {
     fn test_rollup_skips_open_bucket() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        let now = now_ms();
+        let now = NOW;
         let cur = (now / 60_000) * 60_000;
         insert_tick(&conn, "BTC/USD", cur, 1.0, "test").unwrap();
-        run_downsampling_rollups(&conn).unwrap();
-        assert_eq!(candle_at(&conn, "candles_1m", "BTC/USD", cur), None);
+        run_downsampling_rollups_at(&conn, NOW).unwrap();
+        assert_eq!(candle_at(&conn, "candles_1m", "BTC/USD", cur).unwrap(), None);
     }
 
     /// Steady-state rollup cost with full retention: 24h of 1s SOL ticks, 13 assets
@@ -472,10 +491,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now = NOW;
 
         // Align to a minute boundary 2 minutes in the past
         let base_minute = (now / 60_000 - 2) * 60_000;
@@ -489,7 +505,7 @@ mod tests {
         insert_tick(&conn, "BTC/USD", ancient, 50_000.0, "binance-batch").unwrap();
 
         // Run rollups and pruning
-        run_downsampling_rollups(&conn).unwrap();
+        run_downsampling_rollups_at(&conn, NOW).unwrap();
 
         // 1. Verify 1m candle was generated for the 2-minutes-ago bucket (chronological order)
         let candles = get_candles(&conn, "candles_1m", "BTC/USD", 10).unwrap();
