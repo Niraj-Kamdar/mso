@@ -557,7 +557,7 @@ async fn openapi_handler() -> impl IntoResponse {
                 "get": {
                     "tags": ["Market Data"],
                     "summary": "Get historical OHLC & TWAP candles",
-                    "description": "Retrieve historical candle bars aggregated by the continuous time-series rollup worker.",
+                    "description": "Retrieve historical OHLC + TWAP candle bars. `1s` returns the raw stored ticks as one-tick bars; `1m`, `1h` and `1d` are aggregated by the rollup worker.",
                     "security": [
                         { "ApiKeyHeader": [] },
                         { "BearerAuth": [] },
