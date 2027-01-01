@@ -1,5 +1,6 @@
 use axum::{
-    extract::{Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json},
     routing::get,
@@ -8,9 +9,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::auth::{AuthManager, ApiKeyScope};
+use crate::auth::{ApiKeyMetadata, AuthError, AuthManager};
 use crate::config::{self, clamp_effective_ttl};
-use crate::feed::FeedCoordinator;
+use crate::feed::{now_ms, FeedCoordinator};
 use crate::server::validator::{clamp_limit, clamp_window_ms, validate_interval, validate_symbol};
 
 #[derive(Clone)]
@@ -49,23 +50,46 @@ pub struct StatsQuery {
     pub key: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)] // a misspelled `time` must not silently mean "now"
 pub struct PushTickPayload {
-    pub symbol: String,
+    pub id: String,
     pub price: f64,
+    /// Unix ms; server receive time when omitted.
     #[serde(default)]
-    pub timestamp: Option<i64>,
+    pub time: Option<i64>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PushTicksRequest {
+    pub source: String,
     pub ticks: Vec<PushTickPayload>,
 }
 
-const MAX_BATCH_SIZE: usize = 1000;
-const MAX_TIMESTAMP_DRIFT_MS: i64 = 60_000; // Allow 60 seconds into future
+#[derive(Serialize)]
+pub struct PushTicksResponse {
+    pub accepted: usize,
+    pub rejected: Vec<RejectedTick>,
+}
 
-fn authenticate_request(headers: &HeaderMap, query_key: Option<&str>, auth: &AuthManager, required_scope: ApiKeyScope) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+#[derive(Serialize)]
+pub struct RejectedTick {
+    pub id: String,
+    pub error: String,
+}
+
+const MAX_BATCH_SIZE: usize = 1000;
+const MAX_PUSH_BODY_BYTES: usize = 256 * 1024;
+const MAX_FUTURE_DRIFT_MS: i64 = 5 * 60_000;
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn api_error(status: StatusCode, message: impl Into<String>) -> ApiError {
+    (status, Json(serde_json::json!({ "error": message.into() })))
+}
+
+fn authenticate_request(headers: &HeaderMap, query_key: Option<&str>, auth: &AuthManager) -> Result<ApiKeyMetadata, ApiError> {
     let key = headers
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
@@ -85,24 +109,16 @@ fn authenticate_request(headers: &HeaderMap, query_key: Option<&str>, auth: &Aut
         })
         .or(query_key);
 
-    match key {
-        Some(k) => match auth.authenticate_with_scope(k, required_scope) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                use crate::auth::AuthError;
-                let status = match e {
-                    AuthError::MissingKey | AuthError::InvalidKey | AuthError::ExpiredKey | AuthError::RevokedKey => StatusCode::UNAUTHORIZED,
-                    AuthError::InsufficientScope => StatusCode::FORBIDDEN,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                Err((status, Json(serde_json::json!({ "error": e.to_string() }))))
-            }
-        },
-        None => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Missing x-api-key header or ?key= parameter" })),
-        )),
-    }
+    let Some(key) = key else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "Missing x-api-key header or ?key= parameter"));
+    };
+    auth.authenticate(key).map_err(|e| {
+        let status = match e {
+            AuthError::MissingKey | AuthError::InvalidKey | AuthError::ExpiredKey | AuthError::RevokedKey => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        api_error(status, e.to_string())
+    })
 }
 
 pub fn create_rest_router(feed: FeedCoordinator, auth: AuthManager) -> Router {
@@ -115,7 +131,12 @@ pub fn create_rest_router(feed: FeedCoordinator, auth: AuthManager) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/api/v1/price", get(get_price_handler))
-        .route("/api/v1/ticks", get(get_ticks_handler).post(post_ticks_handler))
+        .route(
+            "/api/v1/ticks",
+            get(get_ticks_handler)
+                .post(post_ticks_handler)
+                .layer(DefaultBodyLimit::max(MAX_PUSH_BODY_BYTES)),
+        )
         .route("/api/v1/candles", get(get_candles_handler))
         .route("/api/v1/stats", get(get_stats_handler))
         .route("/openapi.json", get(openapi_handler))
@@ -139,7 +160,7 @@ async fn get_price_handler(
     headers: HeaderMap,
     Query(query): Query<PriceQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth, ApiKeyScope::Read) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
         return auth_err.into_response();
     }
 
@@ -199,7 +220,7 @@ async fn get_ticks_handler(
     headers: HeaderMap,
     Query(query): Query<TicksQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth, ApiKeyScope::Read) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
         return auth_err.into_response();
     }
 
@@ -221,165 +242,72 @@ async fn get_ticks_handler(
     }
 }
 
-async fn post_ticks_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<PushTicksRequest>,
-) -> impl IntoResponse {
-    // 1. Validate batch size (Issue #9)
+/// Writes a batch of prices to one push source. The key is checked before the
+/// body is read, so unauthenticated callers cannot make the server parse it.
+async fn post_ticks_handler(State(state): State<Arc<AppState>>, request: Request) -> Result<Json<PushTicksResponse>, ApiError> {
+    // Writes take the key from headers only, never `?key=`.
+    let key = authenticate_request(request.headers(), None, &state.auth)?;
+    if key.write_sources.is_empty() {
+        return Err(api_error(StatusCode::FORBIDDEN, "API key is read-only"));
+    }
+
+    let body = Bytes::from_request(request, &state)
+        .await
+        .map_err(|e| api_error(e.status(), e.body_text()))?;
+    let payload: PushTicksRequest = serde_json::from_slice(&body)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("Invalid request body: {}", e)))?;
+
+    let cfg = config::get();
+    let name = payload.source;
+    let Some(source) = cfg.push_source(&name) else {
+        return Err(api_error(StatusCode::BAD_REQUEST, format!("'{}' is not a push source", name)));
+    };
+    if !key.can_write(&name) {
+        return Err(api_error(StatusCode::FORBIDDEN, format!("API key has no write scope for source '{}'", name)));
+    }
     if payload.ticks.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "Empty batch not allowed, ticks array must contain at least one item"
-            })),
-        ).into_response();
+        return Err(api_error(StatusCode::BAD_REQUEST, "ticks must contain at least one item"));
     }
-
     if payload.ticks.len() > MAX_BATCH_SIZE {
-        return (
+        return Err(api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({
-                "error": format!("Batch size {} exceeds maximum allowed {}", payload.ticks.len(), MAX_BATCH_SIZE)
-            })),
-        ).into_response();
+            format!("Batch size {} exceeds maximum allowed {}", payload.ticks.len(), MAX_BATCH_SIZE),
+        ));
     }
 
-    // 2. Authenticate with write scope (Issue #2, #6, #13)
-    let key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| {
-            headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    let lower = v.to_lowercase();
-                    if lower.starts_with("bearer ") {
-                        Some(&v[7..])
-                    } else {
-                        None
-                    }
-                })
-        });
-
-    match key {
-        Some(k) => match state.auth.authenticate_with_scope(k, ApiKeyScope::Write) {
-            Ok(_) => {},
-            Err(e) => {
-                use crate::auth::AuthError;
-                let status = match e {
-                    AuthError::MissingKey | AuthError::InvalidKey | AuthError::ExpiredKey | AuthError::RevokedKey => StatusCode::UNAUTHORIZED,
-                    AuthError::InsufficientScope => StatusCode::FORBIDDEN,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                return (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-            }
-        },
-        None => return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Missing x-api-key header or Authorization header" })),
-        ).into_response(),
-    }
-
-    // 3. Get current time for validation and default timestamps
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-
-    // 4. Validate and process each tick
-    let mut ingested = 0;
-    let mut errors = Vec::new();
-    let mut tick_counter: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let now = now_ms();
+    let oldest = now - cfg.retention.ticks_ms();
+    let declared = cfg.ids_for(source);
+    let mut valid = Vec::new();
+    let mut rejected = Vec::new();
 
     for tick in payload.ticks {
-        // Validate symbol: must be configured AND fed by a push source.
-        // A write key can never overwrite a polled market price (binance & co).
-        let symbol = tick.symbol.trim().to_uppercase();
-        if !config::is_push_symbol(&symbol) {
-            errors.push(format!("Symbol '{}' is not configured for push ingestion", symbol));
-            continue;
-        }
-
-        // Validate price (Issue #5)
-        if !tick.price.is_finite() || tick.price <= 0.0 {
-            errors.push(format!("Invalid price {} for symbol '{}'", tick.price, symbol));
-            continue;
-        }
-
-        // Handle timestamp (Issue #3, #8, #11, #14)
-        let timestamp = match tick.timestamp {
-            Some(ts) => {
-                // Reject future timestamps beyond drift tolerance
-                if ts > now + MAX_TIMESTAMP_DRIFT_MS {
-                    errors.push(format!("Timestamp {} for '{}' is too far in the future", ts, symbol));
-                    continue;
-                }
-                // Reject very old timestamps (more than 24 hours old)
-                if ts < now - 86_400_000 {
-                    errors.push(format!("Timestamp {} for '{}' is too old (> 24 hours)", ts, symbol));
-                    continue;
-                }
-                ts
-            }
-            None => {
-                // Assign unique timestamp for same-symbol ticks in batch
-                let counter = tick_counter.entry(symbol.clone()).or_insert(0);
-                let unique_ts = now + *counter;
-                *counter += 1;
-                unique_ts
-            }
-        };
-
-        // 5. Check cache for stale data (Issue #7)
-        let should_ingest = if let Some(cached) = state.feed.l1_cache.get(&symbol) {
-            // Only ingest if newer than cached data
-            timestamp >= cached.timestamp
+        let time = tick.time.unwrap_or(now);
+        let error = if !declared.contains(&tick.id) {
+            format!("unknown id for source {}", name)
+        } else if !(tick.price.is_finite() && tick.price > 0.0) {
+            "price must be a finite number greater than 0".to_string()
+        } else if time > now + MAX_FUTURE_DRIFT_MS {
+            "time is more than 5 minutes in the future".to_string()
+        } else if time < oldest {
+            "time is older than tick retention".to_string()
         } else {
-            true
-        };
-
-        if !should_ingest {
-            errors.push(format!("Tick for '{}' with timestamp {} is older than cached data", symbol, timestamp));
+            valid.push((tick.id, tick.price, time));
             continue;
-        }
-
-        // 6. Persist to database synchronously (Issue #4)
-        let db_result = state.feed.db.with_conn(|conn| {
-            crate::db::queries::insert_tick(conn, &symbol, timestamp, tick.price, "push")
-        });
-
-        match db_result {
-            Ok(_) => {
-                // 7. Update cache and broadcast only after successful persistence
-                state.feed.record_tick(&symbol, tick.price, timestamp, "push");
-                ingested += 1;
-            }
-            Err(e) => {
-                errors.push(format!("Failed to persist tick for '{}': {}", symbol, e));
-            }
-        }
+        };
+        rejected.push(RejectedTick { id: tick.id, error });
     }
 
-    // 8. Return appropriate response (Issue #12)
-    // Always return consistent schema: { success, ingested, errors }
-    let status = if ingested > 0 {
-        StatusCode::OK
-    } else if !errors.is_empty() {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::OK
-    };
+    let accepted = valid.len();
+    if accepted > 0 {
+        state
+            .feed
+            .ingest_batch(source, valid)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to persist ticks: {}", e)))?;
+    }
 
-    (
-        status,
-        Json(serde_json::json!({
-            "success": ingested > 0,
-            "ingested": ingested,
-            "errors": if errors.is_empty() { serde_json::Value::Array(vec![]) } else { serde_json::to_value(errors).unwrap() }
-        })),
-    ).into_response()
+    Ok(Json(PushTicksResponse { accepted, rejected }))
 }
 
 async fn get_candles_handler(
@@ -387,7 +315,7 @@ async fn get_candles_handler(
     headers: HeaderMap,
     Query(query): Query<CandlesQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth, ApiKeyScope::Read) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
         return auth_err.into_response();
     }
 
@@ -421,7 +349,7 @@ async fn get_stats_handler(
     headers: HeaderMap,
     Query(query): Query<StatsQuery>,
 ) -> impl IntoResponse {
-    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth, ApiKeyScope::Read) {
+    if let Err(auth_err) = authenticate_request(&headers, query.key.as_deref(), &state.auth) {
         return auth_err.into_response();
     }
 
@@ -622,36 +550,44 @@ async fn openapi_handler() -> impl IntoResponse {
                 "PushTickPayload": {
                     "type": "object",
                     "properties": {
-                        "symbol": { "type": "string", "example": "SOL/USD", "description": "Market symbol (must be configured in assets)" },
-                        "price": { "type": "number", "example": 152.34, "description": "Price value (must be > 0 and finite)" },
-                        "timestamp": { "type": "integer", "format": "int64", "example": 1700000000000i64, "description": "Unix epoch in milliseconds (optional, defaults to server time)" }
+                        "id": { "type": "string", "example": "fund-a", "description": "Asset id declared for the source in [[assets]]" },
+                        "price": { "type": "number", "exclusiveMinimum": 0, "example": 12.3456 },
+                        "time": { "type": "integer", "format": "int64", "example": 1700000000000i64, "description": "Unix ms. Defaults to server receive time; at most 5 minutes ahead and no older than tick retention" }
                     },
-                    "required": ["symbol", "price"]
+                    "required": ["id", "price"],
+                    "additionalProperties": false
                 },
                 "PushTicksRequest": {
                     "type": "object",
                     "properties": {
+                        "source": { "type": "string", "example": "my-service", "description": "Name of a [sources.*] entry with type = \"push\"" },
                         "ticks": {
                             "type": "array",
                             "items": { "$ref": "#/components/schemas/PushTickPayload" },
                             "minItems": 1,
-                            "description": "Array of price ticks to ingest"
+                            "maxItems": MAX_BATCH_SIZE
                         }
                     },
-                    "required": ["ticks"]
+                    "required": ["source", "ticks"],
+                    "additionalProperties": false
                 },
                 "PushTicksResponse": {
                     "type": "object",
                     "properties": {
-                        "success": { "type": "boolean", "example": true },
-                        "ingested": { "type": "integer", "example": 5, "description": "Number of ticks successfully ingested" },
-                        "errors": {
+                        "accepted": { "type": "integer", "example": 1 },
+                        "rejected": {
                             "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Validation errors for failed ticks (if any)"
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string", "example": "fund-b" },
+                                    "error": { "type": "string", "example": "unknown id for source my-service" }
+                                },
+                                "required": ["id", "error"]
+                            }
                         }
                     },
-                    "required": ["success", "ingested"]
+                    "required": ["accepted", "rejected"]
                 }
             }
         },
@@ -781,8 +717,8 @@ async fn openapi_handler() -> impl IntoResponse {
                 },
                 "post": {
                     "tags": ["Market Data"],
-                    "summary": "Push external price ticks",
-                    "description": "Allows external services with write-scoped API keys to push price data into mso. Pushed ticks flow through the same ingestion pipeline: cache, broadcast, SQLite, and candle rollups. Use this for custom data sources, computed prices, or off-chain feeds.",
+                    "summary": "Push prices",
+                    "description": "Writes a batch of prices to one push source. Needs a key created with `--write <source>`. Invalid ticks are listed in `rejected`; the rest of the batch is applied. Body limit 256 KB, at most 1000 ticks.",
                     "security": [
                         { "ApiKeyHeader": [] },
                         { "BearerAuth": [] }
@@ -792,34 +728,33 @@ async fn openapi_handler() -> impl IntoResponse {
                         "content": {
                             "application/json": {
                                 "schema": { "$ref": "#/components/schemas/PushTicksRequest" },
-                                "example": {
-                                    "ticks": [
-                                        { "symbol": "SOL/USD", "price": 152.34, "timestamp": 1700000000000i64 },
-                                        { "symbol": "BTC/USD", "price": 45123.50 }
-                                    ]
-                                }
+                                "example": { "source": "my-service", "ticks": [{ "id": "fund-a", "price": 12.3456 }] }
                             }
                         }
                     },
                     "responses": {
                         "200": {
-                            "description": "Ticks ingested successfully",
-                            "content": {
-                                "application/json": {
-                                    "schema": { "$ref": "#/components/schemas/PushTicksResponse" }
-                                }
-                            }
+                            "description": "Batch processed, including when some or all ticks were rejected",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PushTicksResponse" } } }
                         },
                         "400": {
-                            "description": "All ticks failed validation",
+                            "description": "Malformed body, empty batch, or not a push source",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
                         },
                         "401": {
-                            "description": "Missing API key",
+                            "description": "Missing, invalid, expired or revoked key",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
                         },
                         "403": {
-                            "description": "API key requires write scope",
+                            "description": "Key has no write scope for this source",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "413": {
+                            "description": "More than 1000 ticks or a body over 256 KB",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "500": {
+                            "description": "Ticks could not be persisted",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
                         }
                     }
@@ -931,6 +866,7 @@ mod tests {
     use axum::http::{Method, Request};
     use tower::ServiceExt;
     use crate::db::DbManager;
+    use serde_json::json;
 
     #[tokio::test]
     async fn test_rest_endpoints() {
@@ -939,7 +875,7 @@ mod tests {
         let feed = FeedCoordinator::new(db.clone());
 
         // Create an API key
-        let (_id, secret) = auth.create_key("integration-test-app", None, crate::auth::ApiKeyScope::Read).unwrap();
+        let (_id, secret) = auth.create_key("integration-test-app", None, &[]).unwrap();
 
         // Record a tick into L1 cache and DB (current time: /price freshness
         // counts from the tick's own timestamp, so a hardcoded old timestamp
@@ -1055,215 +991,196 @@ mod tests {
     }
 
     // ---------- POST /api/v1/ticks (push ingestion) ----------
-    // FUND-A/NAV is the push-fed asset added to the shared test config
-    // (see config::install_test_config); all other assets are polled.
+    // The shared test config (config::install_test_config) declares push sources
+    // `nav` and `nav-backup`, with assets FUND-A/NAV and FUND-B/NAV.
 
-    fn test_app() -> (Router, String, String) {
-        let db = DbManager::in_memory().unwrap();
-        let auth = AuthManager::new(db.clone()).unwrap();
-        let feed = FeedCoordinator::new(db.clone());
-        let (_rid, read_key) = auth.create_key("read-app", None, ApiKeyScope::Read).unwrap();
-        let (_wid, write_key) = auth.create_key("write-app", None, ApiKeyScope::Write).unwrap();
-        (create_rest_router(feed, auth), read_key, write_key)
+    struct TestApp {
+        app: Router,
+        feed: FeedCoordinator,
+        read_key: String,
+        write_key: String,
     }
 
-    async fn post_ticks(
-        app: &Router,
-        key: Option<&str>,
-        body: serde_json::Value,
-    ) -> axum::response::Response {
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/ticks")
-            .header("content-type", "application/json");
+    fn test_app() -> TestApp {
+        config::get(); // install the test config
+        let db = DbManager::in_memory().unwrap();
+        let auth = AuthManager::new(db.clone()).unwrap();
+        let feed = FeedCoordinator::new(db);
+        let (_, read_key) = auth.create_key("read-app", None, &[]).unwrap();
+        let (_, write_key) = auth.create_key("write-app", None, &["nav".to_string()]).unwrap();
+        TestApp { app: create_rest_router(feed.clone(), auth), feed, read_key, write_key }
+    }
+
+    async fn send(app: &Router, request: Request<axum::body::Body>) -> (StatusCode, serde_json::Value) {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 10_000_000).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn post_raw(t: &TestApp, key: Option<&str>, body: String) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(Method::POST).uri("/api/v1/ticks");
         if let Some(k) = key {
             builder = builder.header("x-api-key", k);
         }
-        app.clone()
-            .oneshot(builder.body(axum::body::Body::from(body.to_string())).unwrap())
-            .await
-            .unwrap()
+        send(&t.app, builder.body(axum::body::Body::from(body)).unwrap()).await
     }
 
-    async fn get_price(app: &Router, read_key: &str, symbol: &str) -> (StatusCode, serde_json::Value) {
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/price?symbol={}&key={}", symbol, read_key))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
+    /// POST `ticks` to the `nav` source with the write key.
+    async fn push(t: &TestApp, ticks: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        post_raw(t, Some(&t.write_key), json!({ "source": "nav", "ticks": ticks }).to_string()).await
+    }
+
+    async fn get(t: &TestApp, uri: &str, key: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder().uri(uri).header("x-api-key", key).body(axum::body::Body::empty()).unwrap();
+        send(&t.app, request).await
+    }
+
+    #[tokio::test]
+    async fn test_post_ticks_auth_and_scope() {
+        let t = test_app();
+        let body = |source: &str| json!({ "source": source, "ticks": [{ "id": "fund-a", "price": 1.0 }] }).to_string();
+
+        assert_eq!(post_raw(&t, None, body("nav")).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(post_raw(&t, Some("nope"), body("nav")).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(post_raw(&t, Some(&t.read_key), body("nav")).await.0, StatusCode::FORBIDDEN);
+        // A write key for `nav` may not write to another push source
+        assert_eq!(post_raw(&t, Some(&t.write_key), body("nav-backup")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_raw(&t, Some(&t.write_key), body("nav")).await.0, StatusCode::OK);
+
+        // The key is checked first: a bad body from a stranger is 401, not 400 or 413
+        assert_eq!(post_raw(&t, None, "x".repeat(MAX_PUSH_BODY_BYTES + 1)).await.0, StatusCode::UNAUTHORIZED);
+        // `?key=` is not accepted for writes
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/ticks?key={}", t.write_key))
+            .body(axum::body::Body::from(body("nav")))
             .unwrap();
-        let status = res.status();
-        (status, body_json(res).await)
-    }
-
-    async fn body_json(response: axum::response::Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(response.into_body(), 10_000_000).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    fn tick(symbol: &str, price: f64) -> serde_json::Value {
-        serde_json::json!({ "symbol": symbol, "price": price })
-    }
-
-    #[tokio::test]
-    async fn test_post_ticks_auth() {
-        let (app, read_key, write_key) = test_app();
-        let body = serde_json::json!({ "ticks": [tick("FUND-A/NAV", 12.34)] });
-
-        // No key -> 401
-        let res = post_ticks(&app, None, body.clone()).await;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-
-        // Read-only key -> 403
-        let res = post_ticks(&app, Some(&read_key), body.clone()).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-
-        // Write key + push-fed asset -> 200, one ingested
-        let res = post_ticks(&app, Some(&write_key), body).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let json = body_json(res).await;
-        assert_eq!(json["success"], serde_json::json!(true));
-        assert_eq!(json["ingested"], serde_json::json!(1));
-        assert_eq!(json["errors"].as_array().unwrap().len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_post_ticks_rejects_polled_assets() {
-        let (app, read_key, write_key) = test_app();
-
-        // Binance-ws and binance assets are pull-only: a write key can never
-        // overwrite a polled market price
-        let body = serde_json::json!({ "ticks": [tick("SOL/USD", 150.0), tick("BTC/USD", 45_000.0)] });
-        let res = post_ticks(&app, Some(&write_key), body).await;
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        let json = body_json(res).await;
-        assert_eq!(json["ingested"], serde_json::json!(0));
-        let errors = json["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 2);
-        assert!(errors[0].as_str().unwrap().contains("push"));
-
-        // Nothing was written: the polled symbol still has no price data at all
-        let (status, _) = get_price(&app, &read_key, "SOL/USD").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn test_post_ticks_timestamp_validation() {
-        let (app, _read, write_key) = test_app();
-        let now = crate::feed::now_ms();
-
-        // More than 60s into the future -> rejected
-        let res = post_ticks(&app, Some(&write_key), serde_json::json!({
-            "ticks": [{ "symbol": "FUND-A/NAV", "price": 12.0, "timestamp": now + 120_000 }]
-        })).await;
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(res).await["ingested"], serde_json::json!(0));
-
-        // More than 24h old -> rejected
-        let res = post_ticks(&app, Some(&write_key), serde_json::json!({
-            "ticks": [{ "symbol": "FUND-A/NAV", "price": 12.0, "timestamp": now - 25 * 3_600_000 }]
-        })).await;
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(res).await["ingested"], serde_json::json!(0));
-
-        // Slightly old (1 minute) is fine
-        let res = post_ticks(&app, Some(&write_key), serde_json::json!({
-            "ticks": [{ "symbol": "FUND-A/NAV", "price": 12.0, "timestamp": now - 60_000 }]
-        })).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(body_json(res).await["ingested"], serde_json::json!(1));
-    }
-
-    #[tokio::test]
-    async fn test_post_ticks_batch_size_limit() {
-        let (app, _read, write_key) = test_app();
-        let ticks: Vec<serde_json::Value> = (0..=MAX_BATCH_SIZE)
-            .map(|i| serde_json::json!({ "symbol": "FUND-A/NAV", "price": 1.0 + i as f64 }))
-            .collect();
-        let res = post_ticks(&app, Some(&write_key), serde_json::json!({ "ticks": ticks })).await;
-        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
-    #[tokio::test]
-    async fn test_post_ticks_mixed_batch() {
-        let (app, read_key, write_key) = test_app();
-        let body = serde_json::json!({
-            "ticks": [
-                { "symbol": "FUND-A/NAV", "price": 12.3456 }, // valid push asset
-                { "symbol": "SOL/USD", "price": 150.0 },      // polled asset -> rejected
-                { "symbol": "FUND-A/NAV", "price": -1.0 },    // bad price -> rejected
-            ]
-        });
-
-        // Partial success: the valid tick applies, the invalid ones are reported
-        let res = post_ticks(&app, Some(&write_key), body).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let json = body_json(res).await;
-        assert_eq!(json["success"], serde_json::json!(true));
-        assert_eq!(json["ingested"], serde_json::json!(1));
-        assert_eq!(json["errors"].as_array().unwrap().len(), 2);
-
-        // The valid tick is readable back through /price
-        let (status, json) = get_price(&app, &read_key, "FUND-A/NAV").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["price"], serde_json::json!(12.3456));
-        assert_eq!(json["source"], serde_json::json!("push"));
-        assert_eq!(json["is_stale"], serde_json::json!(false));
-    }
-
-    #[tokio::test]
-    async fn test_post_ticks_bearer_auth() {
-        let (app, _read, write_key) = test_app();
-
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/v1/ticks")
-                    .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {}", write_key))
-                    .body(axum::body::Body::from(
-                        serde_json::json!({ "ticks": [tick("FUND-A/NAV", 99.9)] }).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
+        assert_eq!(send(&t.app, request).await.0, StatusCode::UNAUTHORIZED);
+        // Bearer scheme, any case
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/ticks")
+            .header("authorization", format!("bEaReR {}", t.write_key))
+            .body(axum::body::Body::from(body("nav")))
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(body_json(res).await["ingested"], serde_json::json!(1));
+        assert_eq!(send(&t.app, request).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
-    async fn test_pushed_stale_tick_is_reported_stale() {
-        let (app, read_key, write_key) = test_app();
-        let now = crate::feed::now_ms();
-
-        // A tick whose payload timestamp is 2h old (inside the 24h batch window)
-        let res = post_ticks(&app, Some(&write_key), serde_json::json!({
-            "ticks": [{ "symbol": "FUND-A/NAV", "price": 55.0, "timestamp": now - 2 * 3_600_000 }]
-        })).await;
-        assert_eq!(res.status(), StatusCode::OK);
-
-        // /price must not present it as fresh: age counts from the tick's own
-        // timestamp, not from when the server cached it
-        let (status, json) = get_price(&app, &read_key, "FUND-A/NAV").await;
+    async fn test_write_key_keeps_read_access() {
+        let t = test_app();
+        push(&t, json!([{ "id": "fund-a", "price": 1.0 }])).await;
+        let (status, _) = get(&t, "/api/v1/price?symbol=FUND-A/NAV", &t.write_key).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["price"], serde_json::json!(55.0));
-        assert_eq!(json["timestamp"], serde_json::json!(now - 2 * 3_600_000));
-        assert_eq!(json["is_stale"], serde_json::json!(true));
+    }
 
-        // A fresh push over it is reported fresh again
-        let res = post_ticks(&app, Some(&write_key), serde_json::json!({
-            "ticks": [{ "symbol": "FUND-A/NAV", "price": 56.0, "timestamp": now }]
-        })).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let (status, json) = get_price(&app, &read_key, "FUND-A/NAV").await;
+    #[tokio::test]
+    async fn test_post_ticks_bad_requests() {
+        let t = test_app();
+        for source in ["binance", "binance-ws", "unknown"] {
+            let body = json!({ "source": source, "ticks": [{ "id": "SOLUSDT", "price": 1.0 }] }).to_string();
+            assert_eq!(post_raw(&t, Some(&t.write_key), body).await.0, StatusCode::BAD_REQUEST, "{}", source);
+        }
+        for body in [
+            "not json".to_string(),
+            json!({ "ticks": [] }).to_string(),
+            json!({ "source": "nav", "ticks": [] }).to_string(),
+            json!({ "source": "nav", "ticks": [{ "id": "fund-a", "price": 1.0, "timestamp": 1 }] }).to_string(),
+        ] {
+            assert_eq!(post_raw(&t, Some(&t.write_key), body.clone()).await.0, StatusCode::BAD_REQUEST, "{}", body);
+        }
+        assert!(t.feed.l1_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_post_ticks_size_limits() {
+        let t = test_app();
+        let ticks: Vec<_> = (0..=MAX_BATCH_SIZE).map(|_| json!({ "id": "fund-a", "price": 1.0 })).collect();
+        assert_eq!(push(&t, json!(ticks)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(push(&t, json!(ticks[..MAX_BATCH_SIZE])).await.0, StatusCode::OK);
+
+        let big = json!([{ "id": "x".repeat(MAX_PUSH_BODY_BYTES), "price": 1.0 }]);
+        assert_eq!(push(&t, big).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_post_ticks_rejects_bad_ticks_and_applies_the_rest() {
+        let t = test_app();
+        let now = now_ms();
+        let retention = config::get().retention.ticks_ms();
+        let (status, body) = push(&t, json!([
+            { "id": "SOLUSDT", "price": 150.0 },
+            { "id": "fund-a", "price": 0.0 },
+            { "id": "fund-a", "price": -1.0 },
+            { "id": "fund-a", "price": 2.0, "time": now + 360_000 },
+            { "id": "fund-a", "price": 3.0, "time": now - retention - 60_000 },
+            { "id": "fund-a", "price": 12.5 },
+        ])).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["price"], serde_json::json!(56.0));
-        assert_eq!(json["is_stale"], serde_json::json!(false));
+        assert_eq!(body["accepted"], 1);
+        let errors: Vec<&str> = body["rejected"].as_array().unwrap().iter().map(|r| r["error"].as_str().unwrap()).collect();
+        assert_eq!(errors, [
+            "unknown id for source nav",
+            "price must be a finite number greater than 0",
+            "price must be a finite number greater than 0",
+            "time is more than 5 minutes in the future",
+            "time is older than tick retention",
+        ]);
+        assert_eq!(body["rejected"][0]["id"], "SOLUSDT");
+
+        // A polled asset was never touched
+        assert!(t.feed.l1_cache.get("SOL/USD").is_none());
+
+        // A batch with nothing valid is still 200
+        let (status, body) = push(&t, json!([{ "id": "nope", "price": 1.0 }])).await;
+        assert_eq!((status, body["accepted"].as_u64()), (StatusCode::OK, Some(0)));
+
+        // 4 minutes of clock drift is allowed
+        let (_, body) = push(&t, json!([{ "id": "fund-a", "price": 13.0, "time": now + 240_000 }])).await;
+        assert_eq!(body["accepted"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_pushed_tick_is_served_everywhere() {
+        let t = test_app();
+        let mut stream = t.feed.broadcast_tx.subscribe(); // what gRPC StreamPrices reads
+        let minute = (now_ms() / 60_000 - 2) * 60_000;
+        let (status, _) = push(&t, json!([
+            { "id": "fund-a", "price": 10.0, "time": minute + 1_000 },
+            { "id": "fund-a", "price": 11.0, "time": minute + 2_000 },
+        ])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stream.try_recv().unwrap().price, 10.0);
+        assert_eq!(stream.try_recv().unwrap().price, 11.0);
+
+        let (_, price) = get(&t, "/api/v1/price?symbol=FUND-A/NAV", &t.read_key).await;
+        assert_eq!((price["price"].as_f64(), price["source"].as_str()), (Some(11.0), Some("nav")));
+
+        // Persisted before the response returned
+        let (_, ticks) = get(&t, "/api/v1/ticks?symbol=FUND-A/NAV", &t.read_key).await;
+        assert_eq!(ticks["samples"].as_array().unwrap().len(), 2);
+
+        t.feed.db.with_conn(crate::db::queries::run_downsampling_rollups).unwrap();
+        let (_, candles) = get(&t, "/api/v1/candles?symbol=FUND-A/NAV&interval=1m", &t.read_key).await;
+        let candle = &candles["candles"][0];
+        assert_eq!((candle["open"].as_f64(), candle["close"].as_f64()), (Some(10.0), Some(11.0)));
+    }
+
+    #[tokio::test]
+    async fn test_push_staleness_follows_cadence() {
+        let t = test_app();
+        let now = now_ms();
+
+        // `every = 60s`: a 50s-old price is still fresh
+        push(&t, json!([{ "id": "fund-a", "price": 55.0, "time": now - 50_000 }])).await;
+        let (_, price) = get(&t, "/api/v1/price?symbol=FUND-A/NAV", &t.read_key).await;
+        assert_eq!(price["is_stale"], false);
+
+        // Hours old is stale, however recently it arrived
+        let (_, body) = push(&t, json!([{ "id": "fund-b", "price": 55.0, "time": now - 2 * 3_600_000 }])).await;
+        assert_eq!(body["accepted"], 1);
+        let (_, price) = get(&t, "/api/v1/price?symbol=FUND-B/NAV", &t.read_key).await;
+        assert_eq!(price["is_stale"], true);
     }
 }

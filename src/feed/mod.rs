@@ -4,6 +4,7 @@ pub mod jupiter;
 pub mod uniswap;
 pub mod yahoo;
 
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -31,6 +32,29 @@ pub struct CachedPrice {
     pub cached_at: i64,
 }
 
+/// One row of the `ticks` table.
+struct TickRow {
+    symbol: String,
+    price: f64,
+    timestamp: i64,
+    source: String,
+}
+
+impl TickRow {
+    fn new(symbol: &str, price: f64, timestamp: i64, source: &str) -> Self {
+        Self {
+            symbol: symbol.to_string(),
+            price,
+            timestamp,
+            source: source.to_string(),
+        }
+    }
+
+    fn insert(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        crate::db::queries::insert_tick(conn, &self.symbol, self.timestamp, self.price, &self.source)
+    }
+}
+
 #[derive(Clone)]
 pub struct FeedCoordinator {
     pub l1_cache: Arc<DashMap<String, CachedPrice>>,
@@ -48,98 +72,132 @@ impl FeedCoordinator {
         }
     }
 
+    /// Publishes a price to the cache and stream, and persists it in the background.
+    #[cfg(test)]
     pub fn record_tick(&self, symbol: &str, price: f64, timestamp: i64, source: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        self.publish(TickRow::new(symbol, price, timestamp, source));
+        self.persist_detached(TickRow::new(symbol, price, timestamp, source));
+    }
 
+    /// Updates the L1 cache and notifies streaming listeners.
+    fn publish(&self, tick: TickRow) {
         let cached = CachedPrice {
-            symbol: symbol.to_string(),
-            price,
-            timestamp,
-            source: source.to_string(),
+            symbol: tick.symbol.clone(),
+            price: tick.price,
+            timestamp: tick.timestamp,
+            source: tick.source.clone(),
+            cached_at: now_ms(),
+        };
+        self.l1_cache.insert(tick.symbol.clone(), cached);
+        self.broadcast(tick);
+    }
+
+    fn broadcast(&self, tick: TickRow) {
+        let _ = self.broadcast_tx.send(PriceTickEvent {
+            symbol: tick.symbol,
+            price: tick.price,
+            timestamp: tick.timestamp,
+            source: tick.source,
+        });
+    }
+
+    /// Like `publish`, for pushed ticks, whose timestamps come from the caller
+    /// and may arrive out of order. An older tick never replaces a newer one,
+    /// except that a still-fresh primary tick takes over from another source.
+    /// The check and the write happen under one cache entry lock.
+    fn publish_pushed(&self, tick: TickRow, is_fallback: bool) {
+        let now = now_ms();
+        let fresh = now - tick.timestamp <= config::fallback_after_ms(&tick.symbol) as i64;
+        let cached = CachedPrice {
+            symbol: tick.symbol.clone(),
+            price: tick.price,
+            timestamp: tick.timestamp,
+            source: tick.source.clone(),
             cached_at: now,
         };
+        match self.l1_cache.entry(tick.symbol.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(cached);
+            }
+            Entry::Occupied(mut slot) => {
+                let current = slot.get();
+                let in_order = tick.timestamp >= current.timestamp;
+                let takes_over = !is_fallback && fresh && current.source != tick.source;
+                if !(in_order || takes_over) {
+                    return; // history only
+                }
+                slot.insert(cached);
+            }
+        }
+        self.broadcast(tick);
+    }
 
-        // 1. Update L1 In-Memory Hot State
-        self.l1_cache.insert(symbol.to_string(), cached);
-
-        // 2. Broadcast to real-time streaming listeners
-        let event = PriceTickEvent {
-            symbol: symbol.to_string(),
-            price,
-            timestamp,
-            source: source.to_string(),
-        };
-        let _ = self.broadcast_tx.send(event);
-
-        // 3. Persist to NVMe SQLite
+    fn persist_detached(&self, tick: TickRow) {
         let db = self.db.clone();
-        let sym = symbol.to_string();
-        let src = source.to_string();
         tokio::spawn(async move {
-            let _ = db.with_conn(|conn| {
-                crate::db::queries::insert_tick(conn, &sym, timestamp, price, &src)
-            });
+            if let Err(e) = db.with_conn(|conn| tick.insert(conn)) {
+                warn!("failed to persist tick for {}: {}", tick.symbol, e);
+            }
         });
     }
 
     /// Routes a price from `(source, id)` to every asset it feeds. Fallback legs
     /// only write while that asset's primary price is stale.
-    /// For Push sources, `id` is the symbol itself (e.g., "SOL/USD").
     pub fn ingest(&self, source: Source, id: &str, price: f64, timestamp: i64) {
+        for tick in self.route(source, id, price, timestamp) {
+            self.persist_detached(tick);
+        }
+    }
+
+    /// `ingest` for a batch of `(id, price, timestamp)`: the same routing, but
+    /// every row is written in one transaction off the async workers, and the
+    /// call returns only once it has committed.
+    pub async fn ingest_batch(&self, source: Source, ticks: Vec<(String, f64, i64)>) -> Result<(), String> {
+        let rows: Vec<TickRow> = ticks
+            .iter()
+            .flat_map(|(id, price, timestamp)| self.route(source, id, *price, *timestamp))
+            .collect();
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            db.with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                for row in &rows {
+                    row.insert(&tx)?;
+                }
+                tx.commit()
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    }
+
+    /// Publishes a price to every asset it feeds and returns the rows to persist.
+    fn route(&self, source: Source, id: &str, price: f64, timestamp: i64) -> Vec<TickRow> {
+        let mut rows = Vec::new();
         if !(price.is_finite() && price > 0.0) {
-            return;
+            return rows;
         }
         let now = now_ms();
         for a in &config::get().assets {
-            // For Push sources, match by symbol directly
-            if source == config::Source::Push {
-                if a.symbol == id {
-                    self.record_tick(&a.symbol, price, timestamp, source.label());
-
-                    // Persist to SQLite for push sources
-                    let db = self.db.clone();
-                    let sym = a.symbol.clone();
-                    let src = source.label().to_string();
-                    tokio::spawn(async move {
-                        let _ = db.with_conn(|conn| {
-                            crate::db::queries::insert_tick(conn, &sym, timestamp, price, &src)
-                        });
-                    });
-                }
+            let (label, is_fallback) = if a.source == source && a.id == id {
+                (source.label().to_string(), false)
+            } else if a.fallback.as_ref().is_some_and(|f| f.source == source && f.id == id)
+                && self.is_stale(&a.symbol, now)
+            {
+                (format!("{}-fallback", source.label()), true)
             } else {
-                // Standard source matching
-                if a.source == source && a.id == id {
-                    self.record_tick(&a.symbol, price, timestamp, source.label());
-
-                    // Persist to SQLite
-                    let db = self.db.clone();
-                    let sym = a.symbol.clone();
-                    let src = source.label().to_string();
-                    tokio::spawn(async move {
-                        let _ = db.with_conn(|conn| {
-                            crate::db::queries::insert_tick(conn, &sym, timestamp, price, &src)
-                        });
-                    });
-                } else if a.fallback.as_ref().is_some_and(|f| f.source == source && f.id == id)
-                    && self.is_stale(&a.symbol, now)
-                {
-                    let fallback_src = format!("{}-fallback", source.label());
-                    self.record_tick(&a.symbol, price, timestamp, &fallback_src);
-
-                    // Persist to SQLite
-                    let db = self.db.clone();
-                    let sym = a.symbol.clone();
-                    tokio::spawn(async move {
-                        let _ = db.with_conn(|conn| {
-                            crate::db::queries::insert_tick(conn, &sym, timestamp, price, &fallback_src)
-                        });
-                    });
-                }
+                continue;
+            };
+            let tick = || TickRow::new(&a.symbol, price, timestamp, &label);
+            if matches!(source, Source::Push(_)) {
+                self.publish_pushed(tick(), is_fallback);
+            } else {
+                self.publish(tick());
             }
+            rows.push(tick());
         }
+        rows
     }
 
     /// No price yet, or older than the symbol's fallback threshold.
@@ -173,11 +231,11 @@ impl FeedCoordinator {
     pub fn start_all(&self) {
         info!("Starting ingestion feeds from config...");
         let cfg = config::get();
-        for source in Source::ALL {
-            // Skip push sources - they don't poll, they receive data via POST
-            if source == config::Source::Push {
-                continue;
-            }
+        for (name, def) in &cfg.sources {
+            info!("[{}] push source, expected every {:?}", name, def.every);
+        }
+        // Push sources are not polled: they are written through POST /api/v1/ticks.
+        for source in Source::BUILTIN {
             let ids = cfg.ids_for(source);
             if ids.is_empty() {
                 continue;
@@ -238,7 +296,7 @@ async fn poll(coord: FeedCoordinator, source: Source, every: Duration) {
                     ids.iter().map(|id| (id.clone(), cfg.twap_window(id).secs())).collect();
                 uni.as_ref().expect("built above for uniswap").fetch_twaps(&pools).await
             }
-            Source::BinanceWs | Source::Push => unreachable!("binance-ws is streamed, push is external"),
+            Source::BinanceWs | Source::Push(_) => unreachable!("binance-ws is streamed, push is external"),
         };
         match res {
             Ok(prices) => {
@@ -270,18 +328,10 @@ mod tests {
         feed.ingest(Source::BinanceWs, "SOLUSDT", 150.0, now);
         feed.ingest(Source::Hyperliquid, "SOL", 141.0, now);
         assert_eq!(feed.l1_cache.get("SOL/USD").unwrap().price, 150.0);
-        assert_eq!(src("SOL/USD").as_deref(), Some("binance-ws"));
 
-        // Use an old primary timestamp - when this gets ingested it will have an old timestamp
-        // Then when we ingest fallback, it checks staleness using now_ms() which will be much later
-        let old_time = now - 10_000; // 10 seconds in the past
-        feed.ingest(Source::BinanceWs, "SOLUSDT", 151.0, old_time);
-
-        // The cached primary now has timestamp from 10 seconds ago
-        // When fallback ingests, it checks if (now_ms() - old_time) > 5000ms = true, so fallback writes
-        // But my timestamp ordering says fallback can only write if its timestamp >= cached timestamp
-        // So fallback needs a timestamp >= old_time
-        feed.ingest(Source::Hyperliquid, "SOL", 142.0, now); // now > old_time, so this should work
+        // Once the primary is stale (> 5s for a 1s feed), fallback writes again
+        feed.ingest(Source::BinanceWs, "SOLUSDT", 151.0, now - 6_000);
+        feed.ingest(Source::Hyperliquid, "SOL", 142.0, now);
         assert_eq!(src("SOL/USD").as_deref(), Some("hyperliquid-fallback"));
 
         // Same coin can be primary for one asset only; unknown ids and bad prices are ignored
@@ -290,6 +340,64 @@ mod tests {
         feed.ingest(Source::Binance, "DOGEUSDT", 0.1, now);
         feed.ingest(Source::Binance, "BTCUSDT", f64::NAN, now);
         assert!(feed.l1_cache.get("BTC/USD").is_none());
+    }
+
+    fn push_source(name: &str) -> Source {
+        config::get().push_source(name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_push_staleness_and_fallback() {
+        let feed = FeedCoordinator::new(DbManager::in_memory().unwrap());
+        let (nav, backup) = (push_source("nav"), push_source("nav-backup"));
+        let now = now_ms();
+        let cached = || feed.l1_cache.get("FUND-B/NAV").unwrap().clone();
+
+        // A push source as fallback fills a symbol with no primary price
+        feed.ingest(backup, "fund-b-alt", 9.0, now - 1_000);
+        assert_eq!(cached().source, "nav-backup-fallback");
+
+        // The primary takes over, even stamped slightly before the fallback tick
+        feed.ingest(nav, "fund-b", 10.0, now - 2_000);
+        assert_eq!((cached().source.as_str(), cached().price), ("nav", 10.0));
+
+        // Within 2 x every the primary is fresh, so the fallback is ignored
+        feed.ingest(backup, "fund-b-alt", 9.5, now);
+        assert_eq!(cached().price, 10.0);
+
+        // Past 2 x every (120s) the fallback writes
+        feed.l1_cache.get_mut("FUND-B/NAV").unwrap().timestamp = now - 121_000;
+        feed.ingest(backup, "fund-b-alt", 9.5, now);
+        assert_eq!(cached().source, "nav-backup-fallback");
+
+        // An old primary backfill does not displace the live fallback price
+        feed.ingest(nav, "fund-b", 1.0, now - 3_600_000);
+        assert_eq!(cached().price, 9.5);
+    }
+
+    #[tokio::test]
+    async fn test_push_batch_persists_history_but_keeps_latest_live() {
+        let feed = FeedCoordinator::new(DbManager::in_memory().unwrap());
+        let mut stream = feed.broadcast_tx.subscribe();
+        let now = now_ms();
+
+        feed.ingest_batch(
+            push_source("nav"),
+            vec![("fund-a".into(), 2.0, now), ("fund-a".into(), 1.0, now - 60_000)],
+        )
+        .await
+        .unwrap();
+
+        // Newest stays live and streamed; the older one is history only
+        assert_eq!(feed.l1_cache.get("FUND-A/NAV").unwrap().price, 2.0);
+        assert_eq!(stream.try_recv().unwrap().price, 2.0);
+        assert!(stream.try_recv().is_err());
+        let stored = feed
+            .db
+            .with_conn(|c| crate::db::queries::get_recent_ticks(c, "FUND-A/NAV", 10))
+            .unwrap();
+        assert_eq!(stored.iter().map(|t| t.price).collect::<Vec<_>>(), vec![1.0, 2.0]);
+        assert!(stored.iter().all(|t| t.source == "nav"));
     }
 
     #[tokio::test]

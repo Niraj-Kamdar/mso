@@ -1,37 +1,16 @@
 use rusqlite::{Connection, Result};
 
+/// Adds columns introduced after a database was first created. Runs after the
+/// `CREATE TABLE IF NOT EXISTS` statements, so every table already exists.
 fn migrate_schema(conn: &Connection) -> Result<()> {
-    // Check if api_keys table exists and if scope column is missing
-    let has_scope_column: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('api_keys') WHERE name='scope'",
-            [],
-            |row| {
-                let count: i32 = row.get(0)?;
-                Ok(count > 0)
-            },
-        )
-        .unwrap_or(false);
-
-    if !has_scope_column {
-        // Check if api_keys table exists at all
-        let table_exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='api_keys'",
-                [],
-                |row| {
-                    let count: i32 = row.get(0)?;
-                    Ok(count > 0)
-                },
-            )
-            .unwrap_or(false);
-
-        if table_exists {
-            // Add scope column to existing table with default 'read'
-            conn.execute("ALTER TABLE api_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'read'", [])?;
-        }
+    let has_write_sources: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('api_keys') WHERE name = 'write_sources'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_write_sources {
+        conn.execute("ALTER TABLE api_keys ADD COLUMN write_sources TEXT NOT NULL DEFAULT ''", [])?;
     }
-
     Ok(())
 }
 
@@ -45,9 +24,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         PRAGMA temp_store = MEMORY;
         "#,
     )?;
-
-    // Run migrations for existing databases
-    migrate_schema(conn)?;
 
     conn.execute_batch(
         r#"
@@ -111,10 +87,45 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             created_at INTEGER NOT NULL,
             expires_at INTEGER,          -- NULL = unlimited/permanent
             is_revoked INTEGER NOT NULL DEFAULT 0,
-            scope TEXT NOT NULL DEFAULT 'read'  -- 'read' or 'write'
+            write_sources TEXT NOT NULL DEFAULT ''  -- comma-separated push sources; '' = read-only
         );
         CREATE INDEX IF NOT EXISTS idx_api_keys_lookup ON api_keys(key_hash);
         "#,
     )?;
-    Ok(())
+
+    migrate_schema(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_sources_of(conn: &Connection, id: &str) -> String {
+        conn.query_row("SELECT write_sources FROM api_keys WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_fresh_database_has_write_sources() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap(); // idempotent
+        conn.execute("INSERT INTO api_keys (id, app_name, key_hash, created_at) VALUES ('k', 'a', 'h', 0)", [])
+            .unwrap();
+        assert_eq!(write_sources_of(&conn, "k"), "");
+    }
+
+    #[test]
+    fn test_existing_api_keys_table_is_migrated() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE api_keys (id TEXT PRIMARY KEY, app_name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL, expires_at INTEGER, is_revoked INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO api_keys (id, app_name, key_hash, created_at) VALUES ('old', 'a', 'h', 0);",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+        assert_eq!(write_sources_of(&conn, "old"), "");
+    }
 }

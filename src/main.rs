@@ -66,8 +66,13 @@ enum KeyCommands {
         #[arg(long, help = "Time-to-live in days (omit for unlimited duration)")]
         ttl_days: Option<i64>,
 
-        #[arg(long, default_value = "read", help = "Key scope: 'read' for queries, 'write' for pushing ticks")]
-        scope: String,
+        /// Push source this key may write to (repeatable). Omit for a read-only key.
+        #[arg(long = "write", value_name = "SOURCE")]
+        write: Vec<String>,
+
+        /// TOML config used to check the `--write` names.
+        #[arg(long, env = "MSO_CONFIG")]
+        config: Option<String>,
 
         #[arg(long, default_value = "oracle.db")]
         db: String,
@@ -145,14 +150,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Check if any keys exist. If not, auto-generate initial bootstrap key
             let existing_keys = auth_mgr.list_keys()?;
             if existing_keys.is_empty() {
-                let (id, secret) = auth_mgr.create_key("pnl-backend-bootstrap", None, auth::ApiKeyScope::Read)?;
+                let (id, secret) = auth_mgr.create_key("pnl-backend-bootstrap", None, &[])?;
                 warn!("---------------------------------------------------------------");
                 warn!("⚠️  No API keys found. Generated initial bootstrap key:");
                 warn!("   App: pnl-backend-bootstrap");
                 warn!("   ID:  {}", id);
                 warn!("   KEY: {}", secret);
                 warn!("   TTL: Unlimited");
-                warn!("   Scope: read");
+                warn!("   Write: none (read-only)");
                 warn!("   Add this to your downstream apps (e.g. pnl-backend ORACLE_API_KEY)");
                 warn!("---------------------------------------------------------------");
             } else {
@@ -174,28 +179,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
 
         Commands::Key { action } => match action {
-            KeyCommands::Create { app, ttl_days, scope, db } => {
+            KeyCommands::Create { app, ttl_days, mut write, config, db } => {
                 let db_mgr = DbManager::new(&db)?;
                 let auth_mgr = AuthManager::new(db_mgr)?;
 
-                let key_scope = match scope.to_lowercase().as_str() {
-                    "read" => auth::ApiKeyScope::Read,
-                    "write" => auth::ApiKeyScope::Write,
-                    _ => {
-                        eprintln!("\n❌ Invalid scope '{}'. Must be 'read' or 'write'.\n", scope);
-                        std::process::exit(1);
-                    }
-                };
+                if let Err(e) = check_write_sources(&write, config.as_deref()) {
+                    eprintln!("\n❌ {}\n", e);
+                    std::process::exit(1);
+                }
+                write.sort();
+                write.dedup();
 
                 let ttl_ms = ttl_days.map(|d| d * 24 * 60 * 60 * 1000);
-                match auth_mgr.create_key(&app, ttl_ms, key_scope) {
+                match auth_mgr.create_key(&app, ttl_ms, &write) {
                     Ok((id, secret)) => {
                         println!("\n✅ API Key Created Successfully!");
                         println!("==================================================");
                         println!("App Name:   {}", app);
                         println!("Key ID:     {}", id);
                         println!("API Secret: {}", secret);
-                        println!("Scope:      {}", key_scope.as_str());
+                        println!("Write:      {}", describe_write(&write.join(",")));
                         if let Some(days) = ttl_days {
                             println!("Expires In: {} days", days);
                         } else {
@@ -235,7 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Ok(keys) => {
                         println!("\nRegistered API Keys (Quota: {}/100 active)", keys.iter().filter(|k| !k.is_revoked).count());
                         println!("---------------------------------------------------------------------------------------------------------------------");
-                        println!("{:<36} {:<24} {:<10} {:<8} {:<20}", "Key ID", "App Name", "Status", "Scope", "Expires At");
+                        println!("{:<36} {:<24} {:<10} {:<20} {:<24}", "Key ID", "App Name", "Status", "Expires At", "Write");
                         println!("---------------------------------------------------------------------------------------------------------------------");
                         for k in keys {
                             let status = if k.is_revoked { "REVOKED" } else { "ACTIVE" };
@@ -243,7 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 Some(ts) => chrono_placeholder(ts),
                                 None => "Never".to_string(),
                             };
-                            println!("{:<36} {:<24} {:<10} {:<8} {:<20}", k.id, k.app_name, status, k.scope, exp);
+                            println!("{:<36} {:<24} {:<10} {:<20} {:<24}", k.id, k.app_name, status, exp, describe_write(&k.write_sources));
                         }
                         println!("---------------------------------------------------------------------------------------------------------------------\n");
                     }
@@ -277,6 +280,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+/// Rejects names no key may write to, and warns about ones the config doesn't
+/// declare (the key still works once the source is added).
+fn check_write_sources(names: &[String], config_path: Option<&str>) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    for name in names {
+        if !config::is_valid_source_name(name) {
+            return Err(format!("invalid source name '{}'", name));
+        }
+        if config::Source::builtin(name).is_some() {
+            return Err(format!("'{}' is a pulled source; keys can only write to push sources", name));
+        }
+    }
+    let cfg = config::Config::load(config_path)?;
+    for name in names {
+        if cfg.push_source(name).is_none() {
+            eprintln!("⚠️  No push source '{}' in this config (pass --config to check another file).", name);
+        }
+    }
+    Ok(())
+}
+
+fn describe_write(sources: &str) -> &str {
+    if sources.is_empty() {
+        "-"
+    } else {
+        sources
+    }
 }
 
 fn chrono_placeholder(ts_millis: i64) -> String {

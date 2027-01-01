@@ -15,6 +15,7 @@ Self-hosted, high-performance, multi-asset oracle microservice designed for low-
   - **Fast Tier (1-second update)**: `SOL/USD` continuous Binance WebSocket stream with Hyperliquid fallback.
   - **Standard Tier (60-second batch)**: `BTC/USD`, `ETH/USD`, `ZEC/USD`, `PAXG/USD` (Tokenized Gold via Binance/Jupiter) and Backed xStocks (`SPY/USD`, `NVDA/USD`, `GOOG/USD`, `QQQ/USD`, `TSLA/USD` via Jupiter DEX with Yahoo Finance fallback).
   - **Ethereum L1 (opt-in)**: any Uniswap V3 pool as an on-chain TWAP oracle (e.g. `WETH/USDT`), read via `observe()` with a configurable window (`hot` 1m / `warm` 10m / `cool` 30m / `cold` 1h / custom).
+  - **Push (opt-in)**: prices your own services compute (fund NAVs, index values) written over `POST /api/v1/ticks`.
 - **Time-Series Rollup Pyramid**:
   - Auto-downsamples raw ticks $\rightarrow$ `candles_1m` (7-day retention) $\rightarrow$ `candles_1h` (90-day retention) $\rightarrow$ `candles_1d` (permanent archive).
   - Storage footprint stays $<30$ MB forever.
@@ -86,7 +87,7 @@ binance = 10          # poll Binance every 10s instead of 60s
 
 [[assets]]
 symbol = "SOL/USD"
-source = "binance-ws" # binance-ws | binance | hyperliquid | jupiter | yahoo | uniswap
+source = "binance-ws" # binance-ws | binance | hyperliquid | jupiter | yahoo | uniswap | a push source
 id = "SOLUSDT"
 fallback = { source = "hyperliquid", id = "SOL" }
 
@@ -103,6 +104,28 @@ docker run ... -v $PWD/mso.toml:/config/mso.toml:ro -e MSO_CONFIG=/config/mso.to
 ```
 
 Unknown keys, duplicate symbols, unknown sources, and zero intervals are rejected at startup.
+
+### Push sources
+
+A push source is not polled: an external process writes its prices with
+[`POST /api/v1/ticks`](#pushing-prices). Pushed prices get the same cache, stream,
+persistence, candles and stats as any other source.
+
+```toml
+[sources.my-service]
+type  = "push"
+every = "60s"        # expected cadence: "500ms", "10s", "1m", "1h" or "1d" (max 30d)
+
+[[assets]]           # as above, this replaces the default list
+symbol = "FUND-A/NAV"
+source = "my-service"
+id     = "fund-a"
+```
+
+`every` sets staleness the way a poll interval does: a fallback takes over once the
+price is older than `max(2 x every, 5s)`. A pushed asset can have a `fallback`, and a
+push source can be another asset's fallback
+(`fallback = { source = "my-service", id = "sol" }`).
 
 ### Ethereum mainnet via Uniswap V3 TWAP
 
@@ -171,12 +194,19 @@ docker exec -it metasquare-oracle mso key create --app pnl-backend --ttl-days 30
 # When running locally:
 ./target/release/mso key create --app pnl-backend --ttl-days 30
 
+# Key that may also push to a push source (repeat --write for several):
+./target/release/mso key create --app my-service --write my-service --config mso.toml
+
 # List all keys and quota status:
 ./target/release/mso key list
 
 # Revoke a key:
 ./target/release/mso key revoke --id <KEY_ID>
 ```
+
+Every key can read. A key can write only to the push sources named with `--write`, and
+never to a pulled source such as `binance`. A running server loads keys at startup, so
+restart it after creating or revoking one from the CLI.
 
 ---
 
@@ -189,10 +219,39 @@ All requests must provide an active API key via `x-api-key: <KEY>` header, `Auth
 | `/health` | GET | None (Public) | Node uptime and service health check |
 | `/api/v1/price` | GET | `symbol`, `max_age_ms` | Latest price tick with cache indicator |
 | `/api/v1/ticks` | GET | `symbol`, `limit` (1..300) | Recent chronological ticks for charts & sparklines |
+| `/api/v1/ticks` | POST | JSON body, write key | Push a batch of prices to a push source |
 | `/api/v1/candles` | GET | `symbol`, `interval` (`1s`,`1m`,`1h`,`1d`), `limit` | Historical OHLC + TWAP candle bars |
 | `/api/v1/stats` | GET | `symbol`, `window_ms` (10s..24h) | Windowed High/Low, TWAP, and return percentage |
 | `/` or `/docs` | GET | None (Public) | Interactive Scalar API Reference & Docs |
 | `/openapi.json` | GET | None (Public) | OpenAPI 3.1.0 JSON Specification |
+
+### Pushing prices
+
+```bash
+curl -X POST http://localhost:4000/api/v1/ticks \
+  -H "x-api-key: $MSO_WRITE_KEY" \
+  -d '{ "source": "my-service",
+        "ticks": [ { "id": "fund-a", "price": 12.3456, "time": 1791035346214 },
+                   { "id": "fund-b", "price": 98.10 } ] }'
+# {"accepted":1,"rejected":[{"id":"fund-b","error":"unknown id for source my-service"}]}
+```
+
+`time` is Unix milliseconds and defaults to the server's receive time. Writes accept the
+key in `x-api-key` or `Authorization: Bearer`, not `?key=`.
+
+| Condition | Result |
+|---|---|
+| Missing, invalid, expired or revoked key | `401` |
+| Key has no write scope for `source` | `403` |
+| Malformed body, unknown field, empty batch, or `source` is not a push source | `400` |
+| More than 1000 ticks, or body over 256 KB | `413` |
+| `id` not declared for the source | tick listed in `rejected` |
+| `price` not finite or not greater than 0 | tick listed in `rejected` |
+| `time` over 5 minutes ahead, or older than tick retention | tick listed in `rejected` |
+
+The rest of a batch still applies when some ticks are rejected. An older tick is stored
+in history but does not replace a newer live price. Ticks for a fallback leg count as
+accepted but are only used while that asset's primary price is stale.
 
 ---
 

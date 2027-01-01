@@ -31,8 +31,20 @@ candles_1h_days = 90
 [feeds.uniswap]
 twap = "warm"
 
+# Push sources: nothing is polled. An external process writes prices with
+# POST /api/v1/ticks, using a key made by `mso key create --write <name>`.
+# `every` is how often updates are expected ("500ms", "10s", "1m", "1h", "1d").
+# [sources.my-service]
+# type  = "push"
+# every = "60s"
+#
+# [[assets]]
+# symbol = "FUND-A/NAV"
+# source = "my-service"
+# id     = "fund-a"
+
 # One entry per served symbol.
-#   source: binance-ws | binance | hyperliquid | jupiter | yahoo | uniswap
+#   source: binance-ws | binance | hyperliquid | jupiter | yahoo | uniswap | a push source
 #   id:     identifier at that source:
 #           binance pair (SOLUSDT), hyperliquid coin (HYPE),
 #           Solana mint (jupiter), ticker (yahoo),
