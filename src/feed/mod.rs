@@ -107,7 +107,10 @@ impl FeedCoordinator {
     fn is_stale(&self, symbol: &str, now: i64) -> bool {
         self.l1_cache
             .get(symbol)
-            .map_or(true, |e| now - e.timestamp > config::fallback_after_ms(symbol) as i64)
+            .map_or(true, |e| {
+                config::is_future(now, e.timestamp)
+                    || now - e.timestamp > config::fallback_after_ms(symbol) as i64
+            })
     }
 
     /// Ids worth fetching from `source` right now: every primary id, plus

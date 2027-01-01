@@ -203,7 +203,7 @@ Service `oracle.v1.OracleService` ([`proto/oracle.proto`](proto/oracle.proto)), 
 - **`0` or unset**: every tick, as soon as it is ingested (about one per second for the fast tier, one per poll for the rest).
 - **`N > 0`**: at most one tick per `N` ms. The first tick is sent at once; ticks that arrive within `N` ms of the last one sent are coalesced and only the newest is sent when the interval ends. Nothing is sent if no new tick arrived, so values are never repeated.
 
-A client that falls more than 1,024 ticks behind skips ahead to the newest ones instead of being disconnected.
+A client that falls more than 1,024 ticks behind skips ahead to the newest ones instead of being disconnected; the next tick it receives has `gap = true`.
 
 ---
 
