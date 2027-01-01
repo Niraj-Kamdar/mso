@@ -6,12 +6,14 @@ pub mod yahoo;
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tracing::{info, warn};
 
 use crate::config::{self, Source};
+use crate::db::writer::{FlushError, TickWriter, FLUSH_TIMEOUT};
 use crate::db::DbManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +38,8 @@ pub struct FeedCoordinator {
     pub l1_cache: Arc<DashMap<String, CachedPrice>>,
     pub broadcast_tx: broadcast::Sender<PriceTickEvent>,
     pub db: DbManager,
+    writer: TickWriter,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl FeedCoordinator {
@@ -44,7 +48,25 @@ impl FeedCoordinator {
         Self {
             l1_cache: Arc::new(DashMap::new()),
             broadcast_tx,
+            writer: TickWriter::start(db.clone()),
+            tasks: Default::default(),
             db,
+        }
+    }
+
+    /// Commits every queued tick to SQLite. Call [`Self::stop`] first on shutdown.
+    pub async fn flush(&self) -> Result<(), FlushError> {
+        self.writer.flush(FLUSH_TIMEOUT).await
+    }
+
+    /// Stops every feed task and waits for it, so no tick arrives after this.
+    pub async fn stop(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     }
 
@@ -74,14 +96,12 @@ impl FeedCoordinator {
         };
         let _ = self.broadcast_tx.send(event);
 
-        // 3. Persist to NVMe SQLite
-        let db = self.db.clone();
-        let sym = symbol.to_string();
-        let src = source.to_string();
-        tokio::spawn(async move {
-            let _ = db.with_conn(|conn| {
-                crate::db::queries::insert_tick(conn, &sym, timestamp, price, &src)
-            });
+        // 3. Queue for batched persistence (see db::writer)
+        self.writer.push(crate::db::queries::TickRecord {
+            symbol: symbol.to_string(),
+            t: timestamp,
+            price,
+            source: source.to_string(),
         });
     }
 
@@ -145,10 +165,11 @@ impl FeedCoordinator {
             let every = cfg.poll_interval(source);
             info!("[{}] {} ids, every {:?}", source.label(), ids.len(), every);
             let coord = self.clone();
-            match source {
+            let task = match source {
                 Source::BinanceWs => tokio::spawn(binance::start_ws(coord, ids)),
                 _ => tokio::spawn(poll(coord, source, every)),
             };
+            self.tasks.lock().unwrap().push(task);
         }
     }
 }
@@ -459,15 +480,9 @@ mod tests {
         assert_eq!(cached.source, "uniswap");
         assert!((cached.price - EXPECTED_PRICE).abs() < 0.01);
 
-        // record_tick persists asynchronously
-        let mut stored = None;
-        for _ in 0..50 {
-            stored = feed.db.with_conn(|c| crate::db::queries::get_latest_tick(c, "WETH/USDT")).unwrap();
-            if stored.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // record_tick persists in batches; flush commits the open one
+        feed.flush().await.unwrap();
+        let stored = feed.db.with_conn(|c| crate::db::queries::get_latest_tick(c, "WETH/USDT")).unwrap();
         let tick = stored.expect("tick persisted");
         assert_eq!(tick.t, now);
         assert_eq!(tick.source, "uniswap");

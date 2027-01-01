@@ -1,5 +1,6 @@
 pub mod queries;
 pub mod schema;
+pub mod writer;
 
 use rusqlite::{Connection, Result};
 use std::sync::{Arc, Mutex};

@@ -42,6 +42,7 @@ pub struct ApiKeyRecord {
     pub is_revoked: bool,
 }
 
+#[cfg(test)]
 pub fn insert_tick(conn: &Connection, symbol: &str, t: i64, price: f64, source: &str) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO ticks (symbol, t, price, source) VALUES (?1, ?2, ?3, ?4)",
@@ -191,6 +192,21 @@ pub fn get_key_by_hash(conn: &Connection, key_hash: &str) -> Result<Option<ApiKe
         })),
         None => Ok(None),
     }
+}
+
+/// Writes a batch of ticks in one transaction: one fsync-able commit instead of
+/// one per tick.
+pub fn insert_ticks(conn: &Connection, ticks: &[TickRecord]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO ticks (symbol, t, price, source) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for t in ticks {
+            stmt.execute(params![t.symbol, t.t, t.price, t.source])?;
+        }
+    }
+    tx.commit()
 }
 
 pub fn count_active_keys(conn: &Connection) -> Result<usize> {
