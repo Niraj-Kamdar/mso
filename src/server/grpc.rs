@@ -90,7 +90,8 @@ impl OracleService for GrpcOracleService {
         let db_res = self
             .feed
             .db
-            .with_conn(|conn| crate::db::queries::get_latest_tick(conn, &symbol))
+            .call({ let s = symbol.clone(); move |conn| crate::db::queries::get_latest_tick(conn, &s) })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
         match db_res {
@@ -146,7 +147,8 @@ impl OracleService for GrpcOracleService {
         let records = self
             .feed
             .db
-            .with_conn(|conn| crate::db::queries::get_candles(conn, table_name, &symbol, limit))
+            .call({ let s = symbol.clone(); move |conn| crate::db::queries::get_candles(conn, table_name, &s, limit) })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
         let candles = records
@@ -182,7 +184,8 @@ impl OracleService for GrpcOracleService {
         let stats = self
             .feed
             .db
-            .with_conn(|conn| crate::db::queries::get_stats(conn, &symbol, window))
+            .call({ let s = symbol.clone(); move |conn| crate::db::queries::get_stats(conn, &s, window) })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
         match stats {
@@ -217,7 +220,8 @@ impl OracleService for GrpcOracleService {
         let rows = self
             .feed
             .db
-            .with_conn(|conn| crate::db::queries::get_recent_ticks(conn, &symbol, limit))
+            .call({ let s = symbol.clone(); move |conn| crate::db::queries::get_recent_ticks(conn, &s, limit) })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
         let samples = rows
